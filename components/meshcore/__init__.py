@@ -12,6 +12,8 @@ reuse MeshCore's helpers verbatim instead of re-implementing radio init.
 from pathlib import Path
 
 import re
+import ipaddress
+import base64
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
@@ -48,6 +50,34 @@ MeshCoreMessageTrigger = meshcore_ns.class_("MeshCoreMessageTrigger", automation
 
 CONF_RADIO = "radio"
 CONF_ROLE = "role"
+CONF_TCP_COMPANION = "tcp_companion"
+
+
+def _tcp_client_ip(value):
+    try:
+        addr = ipaddress.IPv4Address(cv.string_strict(value))
+    except ValueError as err:
+        raise cv.Invalid("Expected one IPv4 address, not a subnet") from err
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback or addr.is_link_local or str(addr) == "255.255.255.255":
+        raise cv.Invalid("Expected a unicast client IPv4 address")
+    return str(addr)
+
+
+def _validate_tcp(config):
+    if CONF_TCP_COMPANION in config:
+        if not 1 <= len(config[CONF_CHANNELS]) <= 16:
+            raise cv.Invalid("TCP companion requires 1–16 YAML channels")
+        for ch in config[CONF_CHANNELS]:
+            if len(base64.b64decode(ch[CONF_KEY])) != 16:
+                raise cv.Invalid("TCP companion supports 16-byte channel keys only")
+            if not 1 <= len(ch["name"].encode("utf-8")) <= 31:
+                raise cv.Invalid("TCP companion channel name must be 1–31 UTF-8 bytes")
+        if not 1 <= len(config[CONF_NODE_NAME].encode("utf-8")) <= 31:
+            raise cv.Invalid("TCP companion node name must be 1–31 UTF-8 bytes")
+        if len({ch["name"] for ch in config[CONF_CHANNELS]}) != len(config[CONF_CHANNELS]):
+            raise cv.Invalid("TCP companion requires unique channel names")
+    return config
+
 CONF_REMOTE_PASSWORD = "remote_password"
 
 
@@ -327,6 +357,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
+            cv.Optional(CONF_TCP_COMPANION): cv.Schema({
+                cv.Required("allowed_client"): _tcp_client_ip,
+                cv.Optional("port", default=5000): cv.int_range(min=1024, max=65535),
+            }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
@@ -356,6 +390,7 @@ CONFIG_SCHEMA = cv.All(
     ).extend(cv.COMPONENT_SCHEMA),
     _validate_framework,
     _validate_radio_pins,
+    _validate_tcp,
 )
 
 
@@ -365,6 +400,8 @@ async def to_code(config):
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
+    if tcp := config.get(CONF_TCP_COMPANION):
+        cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
     if CONF_REMOTE_PASSWORD in config:
         cg.add(var.set_remote_password(config[CONF_REMOTE_PASSWORD]))
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
