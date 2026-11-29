@@ -169,12 +169,12 @@ def _validate_channel_key(value):
         raw = base64.b64decode(padded, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise cv.Invalid(
-            f"channel key {s!r} is not valid base64 or hex: {exc}"
+            "channel key is not valid base64 or hex"
         ) from exc
     if len(raw) not in (16, 32):
         raise cv.Invalid(
             f"channel key must decode to 16 or 32 bytes (128- or 256-bit "
-            f"PSK); got {len(raw)} bytes from {s!r}"
+            f"PSK); got {len(raw)} bytes"
         )
     return base64.b64encode(raw).decode("ascii")
 
