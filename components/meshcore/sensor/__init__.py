@@ -48,6 +48,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("tx_airtime"): sensor.sensor_schema(unit_of_measurement="s", accuracy_decimals=2, state_class="total_increasing"),
         cv.Optional("rx_airtime"): sensor.sensor_schema(unit_of_measurement="s", accuracy_decimals=2, state_class="total_increasing"),
         cv.Optional("noise_floor"): sensor.sensor_schema(unit_of_measurement="dBm", accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT),
+        cv.Optional("discovery_results"): sensor.sensor_schema(accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT, icon="mdi:radar"),
         cv.Optional("neighbors"): sensor.sensor_schema(accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT),
         cv.Optional("tx_duty_cycle"): sensor.sensor_schema(unit_of_measurement="%", accuracy_decimals=2, state_class=STATE_CLASS_MEASUREMENT),
         cv.Optional(CONF_RSSI): sensor.sensor_schema(
@@ -117,3 +118,6 @@ async def to_code(config):
         cg.add(var.set_neighbors_sensor(await sensor.new_sensor(value)))
     if value := config.get("tx_duty_cycle"):
         cg.add(var.set_tx_duty_cycle_sensor(await sensor.new_sensor(value)))
+
+    if value := config.get("discovery_results"):
+        cg.add(var.set_discovery_results_sensor(await sensor.new_sensor(value)))
