@@ -24,6 +24,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(CONF_MESHCORE_ID): cv.use_id(MeshCoreComponent),
         cv.Optional(CONF_LAST_MESSAGE): text_sensor.text_sensor_schema(),
         cv.Optional("neighbor_summary"): text_sensor.text_sensor_schema(icon="mdi:access-point-network"),
+        cv.Optional("discovery_summary"): text_sensor.text_sensor_schema(icon="mdi:radar"),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -41,3 +42,6 @@ async def to_code(config):
 
     if summary := config.get("neighbor_summary"):
         cg.add(var.set_neighbor_summary(await text_sensor.new_text_sensor(summary)))
+
+    if summary := config.get("discovery_summary"):
+        cg.add(var.set_discovery_summary(await text_sensor.new_text_sensor(summary)))
