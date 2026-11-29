@@ -70,6 +70,16 @@ class EsphomeMesh : public mesh::Mesh {
   float getAirtimeBudgetFactor() const override { return 19.0f; }
 
  private:
+  int searchPeersByHash(const uint8_t *hash) override;
+  void getPeerSharedSecret(uint8_t *dest, int idx) override;
+  void onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) override;
+  bool onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len) override;
+  void reply_remote_(mesh::Packet *request, const mesh::Identity &peer, const uint8_t *secret, const uint8_t *data, size_t len);
+  mesh::Identity remote_peer_;
+  uint8_t remote_secret_[PUB_KEY_SIZE]{}, remote_path_[MAX_PATH_SIZE]{};
+  uint8_t remote_path_len_{0xff};
+  bool remote_active_{false};
+  uint32_t remote_last_ts_{0}, remote_last_ms_{0}, remote_attempt_ms_{0};
   MeshCoreComponent *owner_;
 };
 
@@ -148,6 +158,12 @@ class MeshCoreComponent : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
+  void set_remote_password(const std::string &password) { remote_password_ = password; }
+  const std::string &remote_password() const { return remote_password_; }
+  bool accept_remote_login_timestamp(uint32_t ts);
+  uint16_t remote_battery() { return board_.getBattMilliVolts(); }
+  const std::string &node_name() const { return node_name_; }
+  bool remote_enabled() const { return repeater_ && !remote_password_.empty(); }
   void set_static_identity(const std::string &hex) { this->static_identity_hex_ = hex; }
   void set_repeater(bool repeater) { this->repeater_ = repeater; }
   void set_flood_limits(uint8_t all, uint8_t unscoped, uint8_t advert) { flood_max_ = all; flood_max_unscoped_ = unscoped; flood_max_advert_ = advert; }
@@ -235,6 +251,9 @@ class MeshCoreComponent : public Component {
   // Optional hex-encoded static identity from YAML. When non-empty,
   // wins over whatever's cached in NVS.
   std::string static_identity_hex_;
+  std::string remote_password_;
+  ESPPreferenceObject remote_login_pref_;
+  uint32_t remote_login_highwater_{0};
 
   MeshCoreTextSensor *last_message_sensor_{nullptr};
   MeshCoreSensorBundle *sensors_{nullptr};
