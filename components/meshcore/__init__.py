@@ -387,6 +387,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_TCP_COMPANION): cv.Schema({
                 cv.Required("allowed_client"): _tcp_client_ip,
                 cv.Optional("port", default=5000): cv.int_range(min=1024, max=65535),
+                cv.Optional("allow_channel_edits", default=True): cv.boolean,
             }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
@@ -430,6 +431,7 @@ async def to_code(config):
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
     if tcp := config.get(CONF_TCP_COMPANION):
         cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
+        cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
     if CONF_REMOTE_PASSWORD in config:
         cg.add(var.set_remote_password(config[CONF_REMOTE_PASSWORD]))
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
