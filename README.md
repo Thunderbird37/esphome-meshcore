@@ -91,7 +91,10 @@ For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen
 | `node_name` | esphome-mesh; use a unique name, max 31 UTF-8 bytes for TCP |
 | `private_key` | Optional secret hex identity; otherwise generated and persisted in NVS |
 | `role` | companion (no transit) or repeater |
-| `advert_interval` | 0s = boot only in repeater mode; set e.g. 30min explicitly |
+| `zero_hop_advert_interval` | 4h; periodic local announcement in repeater mode; 0s disables periodic local adverts |
+| `flood_advert_interval` | 48h; periodic multi-hop announcement; 0s disables periodic floods |
+| `neighbor_timeout` | 72h; direct neighbor observation lifetime in RAM |
+| `advert_interval` | Legacy alias for the flood interval; do not combine with `flood_advert_interval` |
 | `flood_max`, `flood_max_unscoped`, `flood_max_advert` | 16, 5, 5; 0–63 hops; zero disables that class |
 | `regions` | []: no scoped flood transit; allowlist public region names |
 | `channels` | List of name, optional key and optional scope |
@@ -110,7 +113,9 @@ Chat-channel PSKs and regional routing keys are separate. Public and hashtag key
 meshcore:
   # Add to your existing meshcore block:
   role: repeater
-  advert_interval: 30min
+  zero_hop_advert_interval: 4h
+  flood_advert_interval: 48h
+  neighbor_timeout: 72h
   flood_max: 16
   flood_max_unscoped: 5
   flood_max_advert: 5
@@ -172,6 +177,20 @@ sensor:
       name: Mesh RX Packets
     tx_packets:
       name: Mesh TX Packets
+    rx_adverts:
+      name: Mesh RX Adverts
+    rx_channel_messages:
+      name: Mesh RX Channel Messages
+    rx_direct_messages:
+      name: Mesh RX Direct Messages
+    radio_rx_packets:
+      name: Mesh Radio RX Packets
+    radio_rx_errors:
+      name: Mesh Radio RX Errors
+    tx_zero_hop_adverts_queued:
+      name: Mesh Zero-Hop Adverts Queued
+    tx_flood_adverts_queued:
+      name: Mesh Flood Adverts Queued
     forward_allowed:
       name: Mesh Forward Allowed
     forward_denied:
@@ -198,6 +217,7 @@ text_sensor:
 switch:
   - platform: template
     name: Mesh Forwarding
+    restore_mode: ALWAYS_ON
     lambda: return id(mesh_hub).forwarding_enabled();
     turn_on_action:
       - lambda: id(mesh_hub).set_forwarding_enabled(true);
@@ -219,7 +239,7 @@ button:
           text: "Hello from ESPHome"
 ```
 
-`battery_voltage` is also available with appropriate battery hardware. RSSI/SNR are from the last accepted channel message, not every transit packet. Counters are since radio start; Forward Allowed/Denied count policy decisions, not successful RF retransmissions. Airtime is in seconds, duty cycle is the previous roughly 60-second interval. Direct neighbors are up to 32 directly heard repeaters seen within two hours; the text summary is capped at 250 bytes, not a complete graph. Forwarding resets enabled on reboot; disabling it does not stop local chat or self-adverts.
+`battery_voltage` is also available with appropriate battery hardware. RSSI/SNR are from the last accepted channel message, not every transit packet. Counters are since radio start; Forward Allowed/Denied count policy decisions, not successful RF retransmissions. Airtime is in seconds, duty cycle is the previous roughly 60-second interval. Direct neighbors are up to 32 directly heard repeaters seen within the configured neighbor timeout (72 hours by default); the text summary is capped at 250 bytes, not a complete graph. Forwarding resets enabled on reboot; disabling it does not stop local chat or self-adverts.
 
 The `meshcore.send_text_message` action supports templatable text and channel; `meshcore.send_message` is a legacy alias. `on_message` exposes channel, payload, RSSI and SNR to automations. Avoid exposing private channel text in logs or Home Assistant to unintended users.
 
@@ -245,3 +265,7 @@ See [docs/TESTING.md](docs/TESTING.md) for the build matrix, hardware acceptance
 ## License and credits
 
 This modified fork is based on [blackax1/esphome-meshcore](https://github.com/blackax1/esphome-meshcore). It retains the original [AGPL-3.0 license](LICENSE), upstream notices and vendored [orlp/ed25519](https://github.com/orlp/ed25519) sources (see `libs/ed25519/src/license.txt`). MeshCore and RadioLib are separate upstream projects; see their repositories and license files for their respective terms. This fork includes modifications dated November 2026. No warranty; verify the firmware and comply with local radio rules.
+
+### Advert scheduling and receive diagnostics
+
+Repeaters send a local zero-hop advert on boot, not a multi-hop flood. The independent periodic schedules start at radio readiness and restart after reboot; manual adverts reset the corresponding timer. The legacy `advert_interval` remains an explicit flood interval override, so migrate old 30min settings to the new keys. Periodic intervals are limited to 30 days; neighbor timeout is 60 seconds to 30 days. Neighbors are observed in RAM, limited to 32 directly heard repeaters, and cleared on restart. The summary shows elapsed time since last heard, not wall-clock timestamps. The new RX advert/channel/direct counters count accepted callbacks (direct counts plain messages), radio RX counters come from RadioLib's wrapper, and self-advert TX counters count queued packets, not successful over-air delivery. All counters reset on restart. Use short intervals only in isolated RF tests, not on the public mesh.
