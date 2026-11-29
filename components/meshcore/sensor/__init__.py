@@ -42,6 +42,13 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("tx_flood_adverts_queued"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_rx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_rx_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_crc_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_header_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_spi_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_other_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_rx_start_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_last_error"): sensor.sensor_schema(accuracy_decimals=0),
+        cv.Optional("radio_last_error_uptime"): sensor.sensor_schema(accuracy_decimals=0, unit_of_measurement="s"),
         cv.Optional("tx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("forward_allowed"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("forward_denied"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
@@ -102,6 +109,20 @@ async def to_code(config):
         cg.add(var.set_radio_rx_packets_sensor(await sensor.new_sensor(value)))
     if value := config.get("radio_rx_errors"):
         cg.add(var.set_radio_rx_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_crc_errors"):
+        cg.add(var.set_radio_crc_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_header_errors"):
+        cg.add(var.set_radio_header_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_spi_errors"):
+        cg.add(var.set_radio_spi_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_other_errors"):
+        cg.add(var.set_radio_other_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_rx_start_errors"):
+        cg.add(var.set_radio_rx_start_errors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_last_error"):
+        cg.add(var.set_radio_last_error_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_last_error_uptime"):
+        cg.add(var.set_radio_last_error_uptime_sensor(await sensor.new_sensor(value)))
     if value := config.get("tx_packets"):
         cg.add(var.set_tx_packets_sensor(await sensor.new_sensor(value)))
     if value := config.get("forward_allowed"):
