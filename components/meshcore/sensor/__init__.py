@@ -34,6 +34,15 @@ CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(MeshCoreSensorBundle),
         cv.GenerateID(CONF_MESHCORE_ID): cv.use_id(MeshCoreComponent),
+        cv.Optional("rx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("tx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("forward_allowed"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("forward_denied"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("tx_airtime"): sensor.sensor_schema(unit_of_measurement="s", accuracy_decimals=2, state_class="total_increasing"),
+        cv.Optional("rx_airtime"): sensor.sensor_schema(unit_of_measurement="s", accuracy_decimals=2, state_class="total_increasing"),
+        cv.Optional("noise_floor"): sensor.sensor_schema(unit_of_measurement="dBm", accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT),
+        cv.Optional("neighbors"): sensor.sensor_schema(accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT),
+        cv.Optional("tx_duty_cycle"): sensor.sensor_schema(unit_of_measurement="%", accuracy_decimals=2, state_class=STATE_CLASS_MEASUREMENT),
         cv.Optional(CONF_RSSI): sensor.sensor_schema(
             unit_of_measurement=UNIT_DECIBEL_MILLIWATT,
             accuracy_decimals=0,
@@ -68,3 +77,22 @@ async def to_code(config):
         cg.add(var.set_snr_sensor(await sensor.new_sensor(snr)))
     if batt := config.get(CONF_BATTERY_VOLTAGE):
         cg.add(var.set_battery_sensor(await sensor.new_sensor(batt)))
+
+    if value := config.get("rx_packets"):
+        cg.add(var.set_rx_packets_sensor(await sensor.new_sensor(value)))
+    if value := config.get("tx_packets"):
+        cg.add(var.set_tx_packets_sensor(await sensor.new_sensor(value)))
+    if value := config.get("forward_allowed"):
+        cg.add(var.set_forward_allowed_sensor(await sensor.new_sensor(value)))
+    if value := config.get("forward_denied"):
+        cg.add(var.set_forward_denied_sensor(await sensor.new_sensor(value)))
+    if value := config.get("tx_airtime"):
+        cg.add(var.set_tx_airtime_sensor(await sensor.new_sensor(value)))
+    if value := config.get("rx_airtime"):
+        cg.add(var.set_rx_airtime_sensor(await sensor.new_sensor(value)))
+    if value := config.get("noise_floor"):
+        cg.add(var.set_noise_floor_sensor(await sensor.new_sensor(value)))
+    if value := config.get("neighbors"):
+        cg.add(var.set_neighbors_sensor(await sensor.new_sensor(value)))
+    if value := config.get("tx_duty_cycle"):
+        cg.add(var.set_tx_duty_cycle_sensor(await sensor.new_sensor(value)))
