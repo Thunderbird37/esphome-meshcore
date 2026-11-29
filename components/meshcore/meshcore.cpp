@@ -382,7 +382,36 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
   return true;
 }
 
+// Reject malformed UTF-8 and binary control bytes before crossing the API boundary.
+static bool valid_chat_text(const std::string &text) {
+  for (size_t i = 0; i < text.size();) {
+    const uint8_t a = static_cast<uint8_t>(text[i++]);
+    if (a < 0x80) {
+      if ((a < 0x20 && a != '\n' && a != '\r' && a != '\t') || a == 0x7f) return false;
+      continue;
+    }
+    unsigned n;
+    uint32_t cp, minimum;
+    if (a >= 0xc2 && a <= 0xdf) { n = 1; cp = a & 0x1f; minimum = 0x80; }
+    else if (a >= 0xe0 && a <= 0xef) { n = 2; cp = a & 0x0f; minimum = 0x800; }
+    else if (a >= 0xf0 && a <= 0xf4) { n = 3; cp = a & 7; minimum = 0x10000; }
+    else return false;
+    if (text.size() - i < n) return false;
+    while (n--) {
+      const uint8_t b = static_cast<uint8_t>(text[i++]);
+      if ((b & 0xc0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3f);
+    }
+    if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+  }
+  return true;
+}
+
 void MeshCoreComponent::on_message_received(const std::string &channel, const std::string &payload, float rssi, float snr) {
+  if (!valid_chat_text(payload)) {
+    ESP_LOGW(TAG, "Dropping invalid UTF-8 or binary chat payload (%u bytes)", (unsigned) payload.size());
+    return;
+  }
   ESP_LOGD(TAG, "rx [%s]: '%s' rssi=%.1f snr=%.1f", channel.c_str(), payload.c_str(), rssi, snr);
   if (this->last_message_sensor_ != nullptr) {
     this->last_message_sensor_->publish_last_message(payload);
@@ -510,10 +539,9 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
 
 void EsphomeMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret,
                                  const mesh::Identity &sender, uint8_t *data, size_t len) {
-  std::string payload(reinterpret_cast<const char *>(data), len);
-  const float rssi = this->_radio->getLastRSSI();
-  const float snr = this->_radio->getLastSNR();
-  this->owner_->on_message_received("Anonymous", payload, rssi, snr);
+  // Anonymous requests are binary protocol messages (login, discovery, etc.),
+  // not chat. Never expose their contents or credentials to HA or logs.
+  ESP_LOGD(TAG, "Anonymous protocol request ignored (%u bytes)", (unsigned) len);
 }
 
 int EsphomeMesh::searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel channels[],
@@ -527,7 +555,7 @@ int EsphomeMesh::searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel ch
       matched++;
     }
   }
-  return matched;
+  return std::min(matched, max_matches);
 }
 
 void EsphomeMesh::onTraceRecv(mesh::Packet *packet, uint32_t tag, uint32_t auth_code,
@@ -642,7 +670,7 @@ void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
   if (type != PAYLOAD_TYPE_GRP_TXT) {
     return;  // ignore opaque group datagrams for now
   }
-  if (len < 6) {
+  if (len < 6 || data[4] != TXT_TYPE_PLAIN) {
     return;
   }
   // Wire format: [timestamp(4) | txt_type(1) | "sender: text\0"]
