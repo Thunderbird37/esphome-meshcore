@@ -48,7 +48,7 @@ esphome-meshcore/
    external_components:
      - source:
          type: git
-         url: hhttps://github.com/blackax1/esphome-meshcore.git
+         url: https://github.com/Thunderbird37/esphome-meshcore.git
          ref: main
          refresh: 0s        # while iterating; remove once you pin a tag
        components: [meshcore]
@@ -133,6 +133,9 @@ See [`example.yaml`](./example.yaml) for a complete file.
 | `tx_power` | no | `17` dBm | Range -9 to 22. SX1276 PA_BOOST tops out around 17 with RadioLib defaults |
 | `tcxo_voltage` | sx126x only | `1.6` V | Range 0.0–3.3 V. Set to 0 for boards with XOSC instead of TCXO |
 | `dio2_as_rf_switch` | sx126x only | `false` | Some boards wire DIO2 to a PA T/R switch instead of a fixed pin |
+| `rxen_pin` | no | — | External RF switch GPIO, paired with txen_pin (SX1262 only) |
+| `txen_pin` | no | — | External RF switch GPIO, paired with rxen_pin (SX1262 only) |
+| `rf_switch_inverted` | no | `false` | Swap RX/TX control assignments; both low in idle. Cannot combine external pins with DIO2 switching. |
 | `rx_boosted_gain` | sx126x only | `false` | SX1262 high-sensitivity RX. ~5 mA more current draw |
 | `node_name` | no | `esphome-mesh` | Up to 32 bytes. Becomes both the contact-list label and the chat sender prefix |
 | `role` | no | `companion` | One of `companion` (RX/TX only), `repeater` (also flood-forwards traffic) |
@@ -473,3 +476,6 @@ component is strictly required. If your radio fails to init with
 This component is licensed under the AGPLv3. It embeds the upstream MeshCore library, which is MIT licensed. The vendored
 `libs/ed25519` is public domain (see `libs/ed25519/src/license.txt`,
 [orlp/ed25519](https://github.com/orlp/ed25519)).
+## Waveshare Core1262-868M external RF switch
+
+The fork supports separate external RF switch pins via RadioLib `setRfSwitchPins`. Configure both pins and disable DIO2 switching. `rf_switch_inverted: true` swaps the RX/TX pin assignments (RXEN low/TXEN high in receive); both pins are low in idle. Waveshare regional documentation disagrees on polarity, so verify your hardware revision before transmitting. The inverted receive setting worked in a native ESPHome receive test; this MeshCore implementation and transmit path are not yet hardware-tested. Start at low output power with a suitable antenna connected. Remove any duplicate GPIO switches and native `sx126x`/`spi` declarations for this radio.
