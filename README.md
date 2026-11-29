@@ -505,3 +505,16 @@ Optional `sensor: - platform: meshcore` fields: `rx_packets`, `tx_packets`, `for
 ### Experimental remote read-only access
 
 Set `remote_password: !secret meshcore_remote_password` in the repeater configuration to enable a single password-authenticated read-only session, expiring after 30 minutes of inactivity. Use a random 12–31 character printable ASCII password without spaces. Login timestamps are persisted; request timestamps checked during the session. Login/status/owner info use the upstream v1.17.1 wire format. Only unscoped requests are supported. No CLI, write access, reboot, or remote configuration. Status RX/TX counts are dispatcher counts, RX error count is not wired yet. Build and client interoperability remain untested. Do not publish credentials.
+
+
+### Experimental TCP Companion (branch tcp-companion)
+
+Opt in under the existing meshcore configuration:
+
+```yaml
+  tcp_companion:
+    allowed_client: !secret meshcore_tcp_client_ip
+    port: 5000
+```
+
+One exact client IPv4 is required; TCP is not encrypted or password-authenticated, and source IP is not a cryptographic identity. Restrict access on a trusted VLAN/firewall or VPN; never expose the port to the Internet. The IP is the source seen by the station, not its own IP. This interface exposes configured 128-bit channel keys to the allowed client. Default disabled. One simultaneous client; connection is closed after 120 s inactivity. Radio/HA remain independent, with listener restarted on WiFi reconnect. Uses MeshCore serial framing (< / >, little-endian length), initial handshake, read-only YAML channels, channel chat TX/RX, RAM inbox of 16 entries, time and adverts. No contact database, direct messages, app-side remote repeater administration, key export, channel/radio writes or TLS. Advertised protocol version 3; interoperability with current iOS app not yet verified. Build and hardware test outstanding. Keep main as rollback.
