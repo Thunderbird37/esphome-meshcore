@@ -530,7 +530,11 @@ void MeshCoreComponent::tcp_loop_() {
 
 void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   uint8_t out[176]{};
-  auto err = [&](uint8_t code) { uint8_t e[2]{1, code}; tcp_frame_(e, 2); };
+  ESP_LOGD(TAG, "TCP companion command: 0x%02x (%u bytes)", (unsigned) data[0], (unsigned) len);
+  auto err = [&](uint8_t code) {
+    ESP_LOGW(TAG, "TCP companion command 0x%02x rejected (error %u)", (unsigned) data[0], (unsigned) code);
+    uint8_t e[2]{1, code}; tcp_frame_(e, 2);
+  };
   auto ok = [&]() { const uint8_t b = 0; tcp_frame_(&b, 1); };
   auto put32 = [&](size_t pos, uint32_t v) { memcpy(out + pos, &v, 4); };
   if (data[0] == 22 && len >= 2) {
@@ -576,6 +580,22 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (ts < MESH_TIME_FLOOR || (ts < now && now - ts > 60)) { err(6); break; }
       if (ts > now) rtc_clock_.setCurrentTime(ts);
       ok(); break;
+    }
+    case 8: { // App onboarding confirms the advertised name.
+      if (len < 2 || len > 33) { err(6); break; }
+      size_t n = len - 1;
+      if (data[len - 1] == 0) --n;
+      const std::string name(reinterpret_cast<const char *>(data + 1), n);
+      // YAML is authoritative. Confirm the existing name without changing
+      // RF identity, persisted preferences, or repeater configuration.
+      if (name == node_name_) {
+        ESP_LOGI(TAG, "TCP companion confirmed configured node name");
+        ok();
+      } else {
+        ESP_LOGW(TAG, "TCP companion name differs from YAML; change node_name in ESPHome");
+        err(6);
+      }
+      break;
     }
     case 31: {
       if (len < 2 || data[1] >= channels_.size()) { err(2); break; }
