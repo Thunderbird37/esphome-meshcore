@@ -39,7 +39,9 @@ meshcore:
   tx_power: 2
   node_name: ExampleRepeater
   role: repeater
-  advert_interval: 30min
+  zero_hop_advert_interval: 4h
+  flood_advert_interval: 48h
+  neighbor_timeout: 72h
   regions:
     - de-mitte
     - de-ks-goe
@@ -83,6 +85,20 @@ sensor:
       name: Mesh RX Packets
     tx_packets:
       name: Mesh TX Packets
+    rx_adverts:
+      name: Mesh RX Adverts
+    rx_channel_messages:
+      name: Mesh RX Channel Messages
+    rx_direct_messages:
+      name: Mesh RX Direct Messages
+    radio_rx_packets:
+      name: Mesh Radio RX Packets
+    radio_rx_errors:
+      name: Mesh Radio RX Errors
+    tx_zero_hop_adverts_queued:
+      name: Mesh Zero-Hop Adverts Queued
+    tx_flood_adverts_queued:
+      name: Mesh Flood Adverts Queued
     forward_allowed:
       name: Mesh Forward Allowed
     forward_denied:
@@ -107,6 +123,7 @@ text_sensor:
 switch:
   - platform: template
     name: Mesh Forwarding
+    restore_mode: ALWAYS_ON
     lambda: return id(mesh_hub).forwarding_enabled();
     turn_on_action:
       - lambda: id(mesh_hub).set_forwarding_enabled(true);
