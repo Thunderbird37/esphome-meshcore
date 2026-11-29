@@ -12,6 +12,11 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/RoutingPolicy.h>
 #include <SHA256.h>
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <algorithm>
 
 namespace esphome {
 namespace meshcore {
@@ -254,6 +259,7 @@ void MeshCoreComponent::loop() {
   }
   this->mesh_->loop();
   this->rtc_clock_.tick();
+  this->tcp_loop_();
 
   const uint32_t now = millis();
   if (now - last_stats_ms_ >= 60000U) publish_stats_();
@@ -279,6 +285,7 @@ void MeshCoreComponent::loop() {
 void MeshCoreComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "MeshCore:");
   ESP_LOGCONFIG(TAG, "  Node name: %s", this->node_name_.c_str());
+  ESP_LOGCONFIG(TAG, "  TCP companion: %s", tcp_allowed_client_.empty() ? "disabled" : "enabled (IPv4 allowlist)");
   ESP_LOGCONFIG(TAG, "  Frequency: %.4f MHz", (float) LORA_FREQ);
   ESP_LOGCONFIG(TAG, "  Bandwidth: %.2f kHz", (float) LORA_BW);
   ESP_LOGCONFIG(TAG, "  Spreading factor: %d", (int) LORA_SF);
@@ -335,7 +342,9 @@ bool MeshCoreComponent::send_text_message(const std::string &text) {
   return this->send_text_message(this->channels_.front().name, text);
 }
 
-bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text) {
+static bool valid_chat_text(const std::string &text);
+
+bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp) {
   if (!this->ready_) {
     ESP_LOGW(TAG, "send_text_message dropped: mesh not ready");
     return false;
@@ -353,21 +362,18 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
     return false;
   }
 
-  if (text.size() > MESHCORE_MAX_TEXT_LEN) {
-    ESP_LOGW(TAG, "send_text_message: trimming '%s' to %u bytes", text.c_str(),
-             (unsigned) MESHCORE_MAX_TEXT_LEN);
-  }
-
-  // Wire format expected by other MeshCore nodes on PAYLOAD_TYPE_GRP_TXT:
-  //   [timestamp(4) | txt_type(1) | "<sender>: <msg>\0"]
-  // See BaseChatMesh::sendGroupMessage in the upstream library.
   const std::string &sender = this->node_name_;
-  const size_t prefix_len = sender.size() + 2;  // "name: "
-  const size_t text_len = std::min(text.size(), MESHCORE_MAX_TEXT_LEN - prefix_len);
+  const size_t prefix_len = sender.size() + 2;
+  if (prefix_len >= MESHCORE_MAX_TEXT_LEN || text.empty() ||
+      text.size() > MESHCORE_MAX_TEXT_LEN - prefix_len || !valid_chat_text(text) || !valid_chat_text(sender)) {
+    ESP_LOGW(TAG, "send_text_message: invalid or oversized text");
+    return false;
+  }
+  const size_t text_len = text.size();
   const size_t total = 5 + prefix_len + text_len;
 
   uint8_t buf[5 + 10 * CIPHER_BLOCK_SIZE + 32];
-  const uint32_t ts = this->rtc_clock_.getCurrentTime();
+  const uint32_t ts = timestamp ? timestamp : this->rtc_clock_.getCurrentTimeUnique();
   memcpy(buf, &ts, 4);
   buf[4] = TXT_TYPE_PLAIN;
   memcpy(&buf[5], sender.data(), sender.size());
@@ -409,6 +415,220 @@ static bool valid_chat_text(const std::string &text) {
     if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
   }
   return true;
+}
+
+
+void MeshCoreComponent::tcp_close_client_() {
+  if (tcp_client_ >= 0) lwip_close(tcp_client_);
+  tcp_client_ = -1;
+  tcp_started_ = false;
+  tcp_app_version_ = 3;
+  tcp_rx_.clear();
+  tcp_tx_.clear();
+}
+
+void MeshCoreComponent::tcp_close_() {
+  tcp_close_client_();
+  if (tcp_server_ >= 0) lwip_close(tcp_server_);
+  tcp_server_ = -1;
+}
+
+void MeshCoreComponent::on_shutdown() { tcp_close_(); }
+
+bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
+  if (tcp_client_ < 0 || !len || len > 176) return false;
+  if (tcp_tx_.size() + len + 3 > 2048) { tcp_close_client_(); return false; }
+  tcp_tx_.push_back('>');
+  tcp_tx_.push_back(static_cast<uint8_t>(len));
+  tcp_tx_.push_back(static_cast<uint8_t>(len >> 8));
+  tcp_tx_.insert(tcp_tx_.end(), data, data + len);
+  return true;
+}
+
+void MeshCoreComponent::queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path) {
+  if (tcp_allowed_client_.empty() || payload.empty() || payload.size() > 160 || !valid_chat_text(payload)) return;
+  for (size_t i = 0; i < channels_.size(); ++i) {
+    if (channel != channels_[i].name) continue;
+    if (tcp_inbox_.size() >= 16) tcp_inbox_.erase(tcp_inbox_.begin());
+    tcp_inbox_.push_back(TcpChat{static_cast<uint8_t>(i), path, snr, timestamp, payload});
+    if (tcp_started_) { const uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
+    return;
+  }
+}
+
+void MeshCoreComponent::tcp_loop_() {
+  if (tcp_allowed_client_.empty()) return;
+#ifdef USE_WIFI
+  if (!wifi::global_wifi_component || !wifi::global_wifi_component->is_connected()) {
+    if (tcp_server_ >= 0 || tcp_client_ >= 0) tcp_close_();
+    return;
+  }
+#else
+  return;
+#endif
+  const uint32_t now = millis();
+  if (tcp_server_ < 0) {
+    if (tcp_retry_ms_ && now - tcp_retry_ms_ < 5000U) return;
+    tcp_retry_ms_ = now;
+    tcp_server_ = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (tcp_server_ < 0) return;
+    int yes = 1;
+    lwip_setsockopt(tcp_server_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(tcp_port_);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (lwip_fcntl(tcp_server_, F_SETFL, O_NONBLOCK) < 0 ||
+        lwip_bind(tcp_server_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0 ||
+        lwip_listen(tcp_server_, 1) < 0) {
+      tcp_close_();
+      ESP_LOGW(TAG, "TCP companion listener failed; retrying");
+      return;
+    }
+    ESP_LOGI(TAG, "TCP companion listening on port %u (one allowed IPv4)", tcp_port_);
+  }
+  sockaddr_in peer{};
+  socklen_t peer_len = sizeof(peer);
+  int fd = lwip_accept(tcp_server_, reinterpret_cast<sockaddr *>(&peer), &peer_len);
+  if (fd >= 0) {
+    if (tcp_client_ >= 0 || peer.sin_family != AF_INET ||
+        peer.sin_addr.s_addr != inet_addr(tcp_allowed_client_.c_str()) ||
+        lwip_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+      lwip_close(fd);
+    } else {
+      tcp_client_ = fd;
+      tcp_last_io_ = now;
+      ESP_LOGI(TAG, "TCP companion client connected");
+    }
+  }
+  if (tcp_client_ < 0) return;
+  if (now - tcp_last_io_ >= 120000U) { tcp_close_client_(); return; }
+  if (!tcp_tx_.empty()) {
+    int n = lwip_send(tcp_client_, tcp_tx_.data(), tcp_tx_.size(), 0);
+    if (n > 0) { tcp_tx_.erase(tcp_tx_.begin(), tcp_tx_.begin() + n); tcp_last_io_ = now; }
+    else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { tcp_close_client_(); return; }
+  }
+  uint8_t buf[256];
+  int n = lwip_recv(tcp_client_, buf, sizeof(buf), 0);
+  if (n == 0) { tcp_close_client_(); return; }
+  if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { tcp_close_client_(); return; }
+  if (n > 0) {
+    tcp_last_io_ = now;
+    if (tcp_rx_.size() + n > 1024) { tcp_close_client_(); return; }
+    tcp_rx_.insert(tcp_rx_.end(), buf, buf + n);
+  }
+  for (int frames = 0; frames < 4 && tcp_client_ >= 0 && tcp_rx_.size() >= 3; ++frames) {
+    size_t len = tcp_rx_[1] | (static_cast<size_t>(tcp_rx_[2]) << 8);
+    if (tcp_rx_[0] != '<' || !len || len > 176) { tcp_close_client_(); return; }
+    if (tcp_rx_.size() < len + 3) break;
+    uint8_t cmd[176];
+    memcpy(cmd, tcp_rx_.data() + 3, len);
+    tcp_rx_.erase(tcp_rx_.begin(), tcp_rx_.begin() + len + 3);
+    tcp_command_(cmd, len);
+  }
+}
+
+void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
+  uint8_t out[176]{};
+  auto err = [&](uint8_t code) { uint8_t e[2]{1, code}; tcp_frame_(e, 2); };
+  auto ok = [&]() { const uint8_t b = 0; tcp_frame_(&b, 1); };
+  auto put32 = [&](size_t pos, uint32_t v) { memcpy(out + pos, &v, 4); };
+  if (data[0] == 22 && len >= 2) {
+    tcp_app_version_ = data[1];
+    out[0] = 13; out[1] = 3; // intentionally limited protocol feature set
+    out[2] = 0; out[3] = channels_.size();
+    memcpy(out + 8, "29 Nov 2026", 11);
+    memcpy(out + 20, "ESPHome MeshCore", 16);
+    memcpy(out + 60, "TCP experimental", 16);
+    tcp_frame_(out, 80);
+    return;
+  }
+  if (data[0] == 1 && len >= 8) {
+    tcp_started_ = true;
+    out[0] = 5; out[1] = ADV_TYPE_CHAT; // host interface persona; RF adverts retain repeater role
+    out[2] = LORA_TX_POWER;
+    out[3] = 22;
+    memcpy(out + 4, mesh_->self_id.pub_key, PUB_KEY_SIZE);
+    // GPS omitted; no location broadcast by TCP handshake.
+    out[47] = 1; // manual contacts
+    put32(48, static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f));
+    put32(52, static_cast<uint32_t>(LORA_BW * 1000 + 0.5f));
+    out[56] = LORA_SF; out[57] = LORA_CR;
+    size_t n = std::min<size_t>(node_name_.size(), 31);
+    memcpy(out + 58, node_name_.data(), n);
+    tcp_frame_(out, 58 + n);
+    return;
+  }
+  if (!tcp_started_) { err(4); return; }
+  switch (data[0]) {
+    case 4: // no contact database in this implementation
+      out[0] = 2;
+      tcp_frame_(out, 5);
+      out[0] = 4;
+      tcp_frame_(out, 5);
+      break;
+    case 5:
+      out[0] = 9; put32(1, rtc_clock_.getCurrentTime()); tcp_frame_(out, 5); break;
+    case 6: {
+      if (len < 5) { err(6); break; }
+      uint32_t ts; memcpy(&ts, data + 1, 4);
+      uint32_t now = rtc_clock_.getCurrentTime();
+      if (ts < MESH_TIME_FLOOR || (ts < now && now - ts > 60)) { err(6); break; }
+      if (ts > now) rtc_clock_.setCurrentTime(ts);
+      ok(); break;
+    }
+    case 31: {
+      if (len < 2 || data[1] >= channels_.size()) { err(2); break; }
+      const auto &ch = channels_[data[1]];
+      out[0] = 18; out[1] = data[1];
+      memcpy(out + 2, ch.name, std::min<size_t>(strnlen(ch.name, sizeof(ch.name)), 31));
+      memcpy(out + 34, ch.channel.secret, 16);
+      tcp_frame_(out, 50); break;
+    }
+    case 3: {
+      if (len < 8 || data[1] != TXT_TYPE_PLAIN || data[2] >= channels_.size()) { err(6); break; }
+      uint32_t ts; memcpy(&ts, data + 3, 4);
+      uint32_t now = millis();
+      if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
+      std::string msg(reinterpret_cast<const char *>(data + 7), len - 7);
+      if (send_text_message(channels_[data[2]].name, msg, ts)) { tcp_last_send_ = now; ok(); }
+      else err(6);
+      break;
+    }
+    case 7: {
+      uint32_t now = millis();
+      if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
+      if (send_self_advert_(len >= 2 && data[1] == 1)) { tcp_last_send_ = now; ok(); }
+      else err(3);
+      break;
+    }
+    case 10: {
+      if (tcp_inbox_.empty()) { out[0] = 10; tcp_frame_(out, 1); break; }
+      const auto &msg = tcp_inbox_.front();
+      size_t pos = 0;
+      out[pos++] = tcp_app_version_ >= 3 ? 17 : 8;
+      if (tcp_app_version_ >= 3) { out[pos++] = static_cast<uint8_t>(msg.snr); pos += 2; }
+      out[pos++] = msg.channel; out[pos++] = msg.path; out[pos++] = TXT_TYPE_PLAIN;
+      put32(pos, msg.timestamp); pos += 4;
+      memcpy(out + pos, msg.text.data(), msg.text.size());
+      if (tcp_frame_(out, pos + msg.text.size())) tcp_inbox_.erase(tcp_inbox_.begin());
+      break;
+    }
+    case 20: {
+      out[0] = 12;
+      uint16_t mv = board_.getBattMilliVolts(); memcpy(out + 1, &mv, 2);
+      tcp_frame_(out, 11); break;
+    }
+    case 43:
+      out[0] = 23; put32(5, 19000); tcp_frame_(out, 9); break;
+    case 59:
+      out[0] = 25; tcp_frame_(out, 3); break;
+    case 64:
+      out[0] = 28; tcp_frame_(out, 1); break;
+    case 23: case 24:
+      out[0] = 15; tcp_frame_(out, 1); break; // no identity export or import
+    default: err(1); break;
+  }
 }
 
 void MeshCoreComponent::on_message_received(const std::string &channel, const std::string &payload, float rssi, float snr) {
@@ -459,8 +679,8 @@ void MeshCoreComponent::bump_rtc_from_mesh(uint32_t mesh_timestamp) {
   global_preferences->sync();
 }
 
-void MeshCoreComponent::send_self_advert_() {
-  if (!this->ready_ || !this->mesh_) return;
+bool MeshCoreComponent::send_self_advert_(bool flood) {
+  if (!this->ready_ || !this->mesh_) return false;
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
   AdvertDataBuilder builder = this->gps_valid_
@@ -475,13 +695,14 @@ void MeshCoreComponent::send_self_advert_() {
     this->advert_retry_after_ms_ = millis() + 5000U;
     ESP_LOGW(TAG, "self-advert: createAdvert failed (pool free=%d), will retry in 5s",
              this->packet_mgr_->getFreeCount());
-    return;
+    return false;
   }
-  this->mesh_->sendFlood(pkt);
+  if (flood) this->mesh_->sendFlood(pkt); else this->mesh_->sendZeroHop(pkt);
   // Dispatcher owns the queued packet and releases it after transmission.
-  this->last_advert_ms_ = millis();
+  if (flood) this->last_advert_ms_ = millis();
   this->advert_retry_after_ms_ = 0;
-  ESP_LOGD(TAG, "self-advert sent: '%s' type=%d (%u bytes)", this->node_name_.c_str(), adv_type, (unsigned) len);
+  ESP_LOGD(TAG, "self-advert queued: '%s' type=%d (%u bytes)", this->node_name_.c_str(), adv_type, (unsigned) len);
+  return true;
 }
 
 bool MeshCoreComponent::load_or_create_identity_() {
@@ -804,6 +1025,7 @@ void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
     }
   }
 
+  this->owner_->queue_tcp_chat(channel_name, payload, sender_ts, static_cast<int8_t>(packet->getSNR() * 4), packet->isRouteFlood() ? packet->path_len : 0xff);
   this->owner_->on_message_received(channel_name, payload, rssi, snr);
 }
 
