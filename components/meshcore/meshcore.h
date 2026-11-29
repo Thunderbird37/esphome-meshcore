@@ -283,7 +283,7 @@ class MeshCoreComponent : public Component {
   uint8_t tcp_ack_next_{0};
   struct PendingRemote { uint8_t key[32]{}; uint8_t command{0}; uint32_t tag{0}, started{0}; };
   PendingRemote tcp_remote_{};
-  struct TcpDirect { uint8_t key[6]{}; uint8_t path{0xff}, type{0}; int8_t snr{0}; uint32_t timestamp{0}; std::string text; };
+  struct TcpDirect { uint8_t key[32]{}; uint8_t path{0xff}, type{0}; int8_t snr{0}; uint32_t timestamp{0}; std::string text; };
   std::vector<TcpDirect> tcp_direct_inbox_;
   void tcp_rebuild_channels_();
   bool tcp_save_channel_(size_t slot, const std::string &name, const uint8_t *key);
@@ -305,7 +305,7 @@ class MeshCoreComponent : public Component {
   bool tcp_persist_messages_{false}, tcp_messages_dirty_{false};
   uint32_t tcp_messages_dirty_ms_{0};
   ESPPreferenceObject tcp_messages_pref_;
-  struct StoredMessage { uint8_t direct, channel, path, type; int8_t snr; uint8_t identity[8]; uint32_t timestamp; char text[161]; };
+  struct StoredMessage { uint8_t direct, channel, path, type; int8_t snr; uint8_t identity[32]; uint32_t timestamp; char text[161]; };
   struct StoredMessages { uint32_t version, count; StoredMessage messages[16]; };
   void tcp_messages_changed_();
   void tcp_load_messages_();
@@ -321,6 +321,11 @@ class MeshCoreComponent : public Component {
    struct ChannelScope { std::string name; TransportKey key; };
    std::vector<ChannelScope> channel_scopes_;
    TransportKey tcp_scope_{};
+   TransportKey tcp_default_scope_{};
+   std::string tcp_default_scope_name_;
+   std::vector<std::string> region_names_;
+   bool tcp_unscoped_{false};
+   const TransportKey *tcp_effective_scope_() const;
    uint32_t forward_allowed_{0}, forward_denied_{0};
    bool forwarding_enabled_{true};
    struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; };
