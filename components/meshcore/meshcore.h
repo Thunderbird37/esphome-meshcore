@@ -43,6 +43,7 @@ class MeshCoreComponent;
 /// MeshCore::Mesh subclass. Surfaces interesting events to the owning
 /// ESPHome component and answers channel-hash lookups from the dispatcher.
 class EsphomeMesh : public mesh::Mesh {
+  friend class MeshCoreComponent;
  public:
   EsphomeMesh(MeshCoreComponent *owner, mesh::Radio &radio, mesh::MillisecondClock &ms,
               mesh::RNG &rng, mesh::RTCClock &rtc, mesh::PacketManager &mgr,
@@ -71,6 +72,9 @@ class EsphomeMesh : public mesh::Mesh {
 
  private:
   int searchPeersByHash(const uint8_t *hash) override;
+  void onAckRecv(mesh::Packet *packet, uint32_t ack_crc) override;
+  int peer_matches_[4]{};
+  int peer_match_count_{0};
   void getPeerSharedSecret(uint8_t *dest, int idx) override;
   void onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) override;
@@ -243,6 +247,37 @@ class MeshCoreComponent : public Component {
   void tcp_command_(const uint8_t *data, size_t len);
   size_t tcp_slot_count_() const;
   void tcp_load_channels_();
+  struct TcpContact {
+    uint8_t key[32]{};
+    uint8_t type{0}, flags{0}, path_len{0xff};
+    uint8_t path[MAX_PATH_SIZE]{};
+    char name[32]{};
+    uint32_t advert_ts{0}, lastmod{0};
+    int32_t lat{0}, lon{0};
+  };
+  std::vector<TcpContact> tcp_contacts_;
+  struct StoredContacts { uint32_t version, count; TcpContact contacts[32]; };
+  ESPPreferenceObject tcp_contacts_pref_;
+  bool tcp_contacts_dirty_{false};
+  uint32_t tcp_contacts_dirty_ms_{0};
+  void tcp_load_contacts_();
+  void tcp_save_contacts_();
+  void tcp_contacts_changed_();
+  int tcp_find_contact_(const uint8_t *key, size_t len) const;
+  void tcp_contact_frame_(uint8_t code, const TcpContact &contact);
+  void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon);
+  void tcp_peer_data_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t type, const uint8_t *data, size_t len);
+  bool tcp_peer_path_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len);
+  void tcp_ack_(mesh::Packet *packet, uint32_t ack);
+  void tcp_sent_(uint32_t tag, uint32_t timeout, bool flood);
+  void tcp_send_peer_packet_(mesh::Packet *packet, const TcpContact &contact);
+  struct PendingAck { uint32_t tag{0}, started{0}; };
+  PendingAck tcp_acks_[8]{};
+  uint8_t tcp_ack_next_{0};
+  struct PendingRemote { uint8_t key[32]{}; uint8_t command{0}; uint32_t tag{0}, started{0}; };
+  PendingRemote tcp_remote_{};
+  struct TcpDirect { uint8_t key[6]{}; uint8_t path{0xff}, type{0}; int8_t snr{0}; uint32_t timestamp{0}; std::string text; };
+  std::vector<TcpDirect> tcp_direct_inbox_;
   void tcp_rebuild_channels_();
   bool tcp_save_channel_(size_t slot, const std::string &name, const uint8_t *key);
   size_t tcp_yaml_channels_{0};
