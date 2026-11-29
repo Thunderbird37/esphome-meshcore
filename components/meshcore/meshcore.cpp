@@ -269,14 +269,18 @@ void MeshCoreComponent::loop() {
 
   // Independent schedules and wrap-safe elapsed timers.
   if (repeater_) {
-    if ((zero_hop_retry_pending_ && now - zero_hop_retry_ms_ >= 5000U) ||
-        (!zero_hop_retry_pending_ && zero_hop_advert_interval_sec_ &&
-         now - last_zero_hop_advert_ms_ >= zero_hop_advert_interval_sec_ * 1000U))
-      send_self_advert_(false);
-    if ((flood_retry_pending_ && now - flood_retry_ms_ >= 5000U) ||
+    // Upstream createAdvert() signs a seconds-resolution timestamp.
+    // Separate the two classes so identical adverts cannot suppress a flood.
+    const bool flood_due = (flood_retry_pending_ && now - flood_retry_ms_ >= 5000U) ||
         (!flood_retry_pending_ && flood_advert_interval_sec_ &&
-         now - last_flood_advert_ms_ >= flood_advert_interval_sec_ * 1000U))
+         now - last_flood_advert_ms_ >= flood_advert_interval_sec_ * 1000U);
+    const bool local_due = (zero_hop_retry_pending_ && now - zero_hop_retry_ms_ >= 5000U) ||
+        (!zero_hop_retry_pending_ && zero_hop_advert_interval_sec_ &&
+         now - last_zero_hop_advert_ms_ >= zero_hop_advert_interval_sec_ * 1000U);
+    if (flood_due && now - last_zero_hop_advert_ms_ >= 5000U)
       send_self_advert_(true);
+    else if (local_due && !flood_due && now - last_flood_advert_ms_ >= 5000U)
+      send_self_advert_(false);
   }
 }
 
