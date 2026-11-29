@@ -445,15 +445,41 @@ bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
   return true;
 }
 
+// The companion app reserves slot zero for Public. Keep the actual YAML
+// vector order unchanged, including the default channel used by HA actions.
+size_t MeshCoreComponent::tcp_slot_count_() const {
+  bool has_public = false;
+  for (const auto &ch : channels_) if (strcmp(ch.name, "Public") == 0) has_public = true;
+  return std::max<size_t>(8, channels_.size() + (has_public ? 0 : 1));
+}
+
+const ChannelDetails *MeshCoreComponent::tcp_channel_at_(size_t slot) const {
+  size_t private_slot = 1;
+  for (const auto &ch : channels_) {
+    if (strcmp(ch.name, "Public") == 0) {
+      if (slot == 0) return &ch;
+    } else if (slot == private_slot++) {
+      return &ch;
+    }
+  }
+  return nullptr;
+}
+
+int MeshCoreComponent::tcp_slot_for_(const std::string &name) const {
+  for (size_t slot = 0; slot < tcp_slot_count_(); ++slot) {
+    const auto *ch = tcp_channel_at_(slot);
+    if (ch && name == ch->name) return static_cast<int>(slot);
+  }
+  return -1;
+}
+
 void MeshCoreComponent::queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path) {
   if (tcp_allowed_client_.empty() || payload.empty() || payload.size() > 160 || !valid_chat_text(payload)) return;
-  for (size_t i = 0; i < channels_.size(); ++i) {
-    if (channel != channels_[i].name) continue;
-    if (tcp_inbox_.size() >= 16) tcp_inbox_.erase(tcp_inbox_.begin());
-    tcp_inbox_.push_back(TcpChat{static_cast<uint8_t>(i), path, snr, timestamp, payload});
-    if (tcp_started_) { const uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
-    return;
-  }
+  const int slot = tcp_slot_for_(channel);
+  if (slot < 0) return;
+  if (tcp_inbox_.size() >= 16) tcp_inbox_.erase(tcp_inbox_.begin());
+  tcp_inbox_.push_back(TcpChat{static_cast<uint8_t>(slot), path, snr, timestamp, payload});
+  if (tcp_started_) { const uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
 }
 
 void MeshCoreComponent::tcp_loop_() {
@@ -540,7 +566,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   if (data[0] == 22 && len >= 2) {
     tcp_app_version_ = data[1];
     out[0] = 13; out[1] = 3; // intentionally limited protocol feature set
-    out[2] = 0; out[3] = std::max<size_t>(8, channels_.size()); // include empty channel slots
+    out[2] = 0; out[3] = tcp_slot_count_(); // include empty slots and reserved Public slot
     memcpy(out + 8, "29 Nov 2026", 11);
     memcpy(out + 20, "ESPHome MeshCore", 16);
     memcpy(out + 60, "TCP experimental", 16);
@@ -653,19 +679,45 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
     case 31: {
       if (len < 2) { err(6); break; }
       ESP_LOGD(TAG, "TCP channel slot requested: %u (slots=%u)", (unsigned) data[1],
-               (unsigned) std::max<size_t>(8, channels_.size()));
-      if (data[1] >= std::max<size_t>(8, channels_.size())) {
-        // Upstream returns NOT_FOUND outside the advertised slot range.
-        err(2); break;
+               (unsigned) tcp_slot_count_());
+      if (data[1] >= tcp_slot_count_()) {
+        // Upstream uses NOT_FOUND when probing beyond the last slot.
+        const uint8_t missing[2]{1, 2}; tcp_frame_(missing, 2); break;
       }
       out[0] = 18; out[1] = data[1];
-      if (data[1] < channels_.size()) {
-        const auto &ch = channels_[data[1]];
-        memcpy(out + 2, ch.name, std::min<size_t>(strnlen(ch.name, sizeof(ch.name)), 31));
-        memcpy(out + 34, ch.channel.secret, 16);
+      if (const auto *ch = tcp_channel_at_(data[1])) {
+        memcpy(out + 2, ch->name, std::min<size_t>(strnlen(ch->name, sizeof(ch->name)), 31));
+        memcpy(out + 34, ch->channel.secret, 16);
       }
-      // Empty slots use the normal zero-filled channel info response.
       tcp_frame_(out, 50); break;
+    }
+    case 32: { // SET_CHANNEL: confirm YAML channels; never overwrite them.
+      if (len != 50 || data[1] >= tcp_slot_count_()) { err(6); break; }
+      const size_t n = strnlen(reinterpret_cast<const char *>(data + 2), 32);
+      if (n > 31) { err(6); break; }
+      const std::string name(reinterpret_cast<const char *>(data + 2), n);
+      if (!valid_chat_text(name)) { err(6); break; }
+      const uint8_t *key = data + 34;
+      const uint8_t zeros[16]{};
+      const uint8_t public_key[16]{0x8b,0x33,0x87,0xe9,0xc5,0xcd,0xea,0x6a,0xc9,0xe5,0xed,0xba,0xa1,0x15,0xcd,0x72};
+      const auto *ch = tcp_channel_at_(data[1]);
+      const bool zero_key = memcmp(key, zeros, sizeof(zeros)) == 0;
+      const bool public_request = name == "Public" && (zero_key || memcmp(key, public_key, sizeof(public_key)) == 0);
+      ESP_LOGD(TAG, "TCP channel confirmation: slot=%u kind=%s", (unsigned) data[1],
+               name.empty() ? "empty" : public_request ? "Public" : "other");
+      if (!ch && name.empty() && zero_key) { ok(); break; }
+      if (ch && name == ch->name &&
+          (memcmp(key, ch->channel.secret, 16) == 0 ||
+           (public_request && memcmp(ch->channel.secret, public_key, 16) == 0))) {
+        ESP_LOGI(TAG, "TCP companion confirmed YAML channel slot %u", (unsigned) data[1]);
+        ok(); break;
+      }
+      if (!ch && data[1] == 0 && public_request)
+        ESP_LOGW(TAG, "TCP onboarding requests Public; explicitly configure Public in YAML to enable it");
+      else
+        ESP_LOGW(TAG, "TCP channel change differs from YAML; no channel changed");
+      err(6);
+      break;
     }
     case 39: { // Local telemetry request, upstream CayenneLPP response.
       if (len != 4) { err(2); break; }
@@ -687,12 +739,14 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       break;
     }
     case 3: {
-      if (len < 8 || data[1] != TXT_TYPE_PLAIN || data[2] >= channels_.size()) { err(6); break; }
+      if (len < 8 || data[1] != TXT_TYPE_PLAIN) { err(6); break; }
+      const auto *ch = tcp_channel_at_(data[2]);
+      if (!ch) { err(2); break; }
       uint32_t ts; memcpy(&ts, data + 3, 4);
       uint32_t now = millis();
       if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
       std::string msg(reinterpret_cast<const char *>(data + 7), len - 7);
-      if (send_text_message(channels_[data[2]].name, msg, ts)) { tcp_last_send_ = now; ok(); }
+      if (send_text_message(ch->name, msg, ts)) { tcp_last_send_ = now; ok(); }
       else err(6);
       break;
     }
