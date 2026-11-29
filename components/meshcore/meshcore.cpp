@@ -1,4 +1,5 @@
 #include "meshcore.h"
+#include <target.h>
 
 #include <base64.hpp>
 
@@ -134,6 +135,7 @@ void MeshCoreComponent::setup() {
 
   this->radio_wrapper_ = std::unique_ptr<ConcreteRadioWrapper>(
       new ConcreteRadioWrapper(*this->radio_, this->board_));
+  esphome_meshcore_compat::radio_driver.wrapper = this->radio_wrapper_.get();
 
   this->packet_mgr_ = std::unique_ptr<StaticPoolPacketManager>(
       new StaticPoolPacketManager(PACKET_POOL_SIZE));
