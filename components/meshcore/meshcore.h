@@ -19,6 +19,7 @@
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
 #include <helpers/TxtDataHelpers.h>
+#include <helpers/TransportKeyStore.h>
 
 // Radio variant selection. Exactly one of USE_SX1262 / USE_SX1276 is
 // defined by the Python side based on `radio:`.
@@ -121,6 +122,11 @@ class MeshCoreComponent : public Component {
   void set_node_name(const std::string &name) { this->node_name_ = name; }
   void set_static_identity(const std::string &hex) { this->static_identity_hex_ = hex; }
   void set_repeater(bool repeater) { this->repeater_ = repeater; }
+  void set_flood_limits(uint8_t all, uint8_t unscoped, uint8_t advert) { flood_max_ = all; flood_max_unscoped_ = unscoped; flood_max_advert_ = advert; }
+  void add_region(const std::string &name);
+  bool allow_forward(const mesh::Packet *packet);
+  uint32_t forward_allowed() const { return forward_allowed_; }
+  uint32_t forward_denied() const { return forward_denied_; }
    void set_gps_location(float latitude, float longitude) {
      this->gps_lat_ = latitude;
      this->gps_lng_ = longitude;
@@ -179,6 +185,9 @@ class MeshCoreComponent : public Component {
 
    std::string node_name_{"esphome-mesh"};
    bool repeater_{false};
+   uint8_t flood_max_{16}, flood_max_unscoped_{5}, flood_max_advert_{5};
+   std::vector<TransportKey> region_keys_;
+   uint32_t forward_allowed_{0}, forward_denied_{0};
    // How often a repeater re-broadcasts its self-advert. 0 = boot only.
    // Default 1800 s (30 min) matches upstream simple_repeater's
    // duty-cycle-conscious cadence. Companion role ignores this.
