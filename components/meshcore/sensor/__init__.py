@@ -35,6 +35,13 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(MeshCoreSensorBundle),
         cv.GenerateID(CONF_MESHCORE_ID): cv.use_id(MeshCoreComponent),
         cv.Optional("rx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("rx_adverts"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("rx_channel_messages"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("rx_direct_messages"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("tx_zero_hop_adverts_queued"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("tx_flood_adverts_queued"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_rx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_rx_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("tx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("forward_allowed"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("forward_denied"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
@@ -80,6 +87,20 @@ async def to_code(config):
 
     if value := config.get("rx_packets"):
         cg.add(var.set_rx_packets_sensor(await sensor.new_sensor(value)))
+    if value := config.get("rx_adverts"):
+        cg.add(var.set_rx_adverts_sensor(await sensor.new_sensor(value)))
+    if value := config.get("rx_channel_messages"):
+        cg.add(var.set_rx_channel_messages_sensor(await sensor.new_sensor(value)))
+    if value := config.get("rx_direct_messages"):
+        cg.add(var.set_rx_direct_messages_sensor(await sensor.new_sensor(value)))
+    if value := config.get("tx_zero_hop_adverts_queued"):
+        cg.add(var.set_tx_zero_hop_adverts_queued_sensor(await sensor.new_sensor(value)))
+    if value := config.get("tx_flood_adverts_queued"):
+        cg.add(var.set_tx_flood_adverts_queued_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_rx_packets"):
+        cg.add(var.set_radio_rx_packets_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_rx_errors"):
+        cg.add(var.set_radio_rx_errors_sensor(await sensor.new_sensor(value)))
     if value := config.get("tx_packets"):
         cg.add(var.set_tx_packets_sensor(await sensor.new_sensor(value)))
     if value := config.get("forward_allowed"):
