@@ -76,6 +76,11 @@ def _validate_tcp(config):
             raise cv.Invalid("TCP companion node name must be 1–31 UTF-8 bytes")
         if len({ch["name"] for ch in config[CONF_CHANNELS]}) != len(config[CONF_CHANNELS]):
             raise cv.Invalid("TCP companion requires unique channel names")
+        if len(config[CONF_CHANNELS]) == 16 and not any(ch["name"] == "Public" for ch in config[CONF_CHANNELS]):
+            raise cv.Invalid("TCP companion reserves slot 0 for Public; configure at most 15 non-Public channels")
+        for ch in config[CONF_CHANNELS]:
+            if ch["name"] == "Public" and base64.b64decode(ch[CONF_KEY]) != bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72"):
+                raise cv.Invalid("TCP companion Public slot requires the standard MeshCore Public key")
     return config
 
 CONF_REMOTE_PASSWORD = "remote_password"
