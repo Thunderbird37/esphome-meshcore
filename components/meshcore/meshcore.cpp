@@ -438,6 +438,8 @@ void MeshCoreComponent::tcp_close_client_() {
   tcp_started_ = false;
   tcp_app_version_ = 3;
   memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key));
+  tcp_unscoped_ = false;
+  tcp_remote_.command = 0;
   tcp_rx_.clear();
   tcp_tx_.clear();
 }
@@ -667,15 +669,15 @@ void MeshCoreComponent::tcp_messages_changed_() {
 
 void MeshCoreComponent::tcp_load_messages_() {
   if (!tcp_persist_messages_) return;
-  tcp_messages_pref_ = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v1." + node_name_));
+  tcp_messages_pref_ = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v2." + node_name_));
   std::unique_ptr<StoredMessages> rec(new StoredMessages{});
   if (!tcp_messages_pref_.load(rec.get()) || rec->version != 1 || rec->count > 16) return;
   for (size_t i = 0; i < rec->count; ++i) {
     const auto &m = rec->messages[i];
     if (!memchr(m.text, 0, sizeof(m.text)) || !m.text[0] || !valid_chat_text(m.text)) continue;
     if (m.direct) {
-      if (tcp_find_contact_(m.identity, 6) < 0 || strlen(m.text) > 158 || m.type != TXT_TYPE_PLAIN) continue;
-      TcpDirect msg{}; memcpy(msg.key, m.identity, 6); msg.path = m.path; msg.type = m.type; msg.snr = m.snr; msg.timestamp = m.timestamp; msg.text = m.text;
+      if (tcp_find_contact_(m.identity, 32) < 0 || strlen(m.text) > 158 || m.type != TXT_TYPE_PLAIN) continue;
+      TcpDirect msg{}; memcpy(msg.key, m.identity, 32); msg.path = m.path; msg.type = m.type; msg.snr = m.snr; msg.timestamp = m.timestamp; msg.text = m.text;
       tcp_direct_inbox_.push_back(std::move(msg));
     } else {
       const auto *ch = tcp_channel_at_(m.channel);
@@ -695,7 +697,7 @@ void MeshCoreComponent::tcp_save_messages_() {
     if (rec->count >= 16 || msg.type != TXT_TYPE_PLAIN) continue; // never persist remote CLI responses
     auto &m = rec->messages[rec->count++];
     m.direct = 1; m.path = msg.path; m.type = msg.type; m.snr = msg.snr; m.timestamp = msg.timestamp;
-    memcpy(m.identity, msg.key, 6); memcpy(m.text, msg.text.data(), msg.text.size());
+    memcpy(m.identity, msg.key, 32); memcpy(m.text, msg.text.data(), msg.text.size());
   }
   for (const auto &msg : tcp_inbox_) {
     if (rec->count >= 16) break;
@@ -786,10 +788,17 @@ void MeshCoreComponent::tcp_sent_(uint32_t tag, uint32_t timeout, bool flood) {
   memcpy(out + 2, &tag, 4); memcpy(out + 6, &timeout, 4); tcp_frame_(out, sizeof(out));
 }
 
+const TransportKey *MeshCoreComponent::tcp_effective_scope_() const {
+  if (tcp_unscoped_) return nullptr;
+  if (!tcp_scope_.isNull()) return &tcp_scope_;
+  if (!tcp_default_scope_.isNull()) return &tcp_default_scope_;
+  return nullptr;
+}
+
 void MeshCoreComponent::tcp_send_peer_packet_(mesh::Packet *packet, const TcpContact &ct) {
-  if (ct.path_len != 0xff) mesh_->sendDirect(packet, const_cast<uint8_t *>(ct.path), ct.path_len);
-  else if (!tcp_scope_.isNull()) {
-    uint16_t codes[2]{tcp_scope_.calcTransportCode(packet), 0};
+  if (ct.path_len != 0xff) mesh_->sendDirect(packet, ct.path, ct.path_len);
+  else if (const auto *scope = tcp_effective_scope_()) {
+    uint16_t codes[2]{scope->calcTransportCode(packet), 0};
     mesh_->sendFlood(packet, codes);
   } else mesh_->sendFlood(packet);
 }
@@ -845,7 +854,7 @@ void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const ui
   std::string msg(reinterpret_cast<const char *>(data + 5), n);
   if (msg.empty() || n > 158 || !valid_chat_text(msg)) return;
   if (tcp_direct_inbox_.size() >= 16) tcp_direct_inbox_.erase(tcp_direct_inbox_.begin());
-  TcpDirect incoming{}; memcpy(incoming.key, ct.key, 6);
+  TcpDirect incoming{}; memcpy(incoming.key, ct.key, 32);
   incoming.path = packet->isRouteFlood() ? packet->path_len : 0xff; incoming.type = flags;
   incoming.snr = static_cast<int8_t>(packet->getSNR() * 4); incoming.timestamp = ts; incoming.text = msg;
   tcp_direct_inbox_.push_back(std::move(incoming));
@@ -884,7 +893,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   auto put32 = [&](size_t pos, uint32_t v) { memcpy(out + pos, &v, 4); };
   if (data[0] == 22 && len >= 2) {
     tcp_app_version_ = data[1];
-    out[0] = 13; out[1] = 3; // intentionally limited protocol feature set
+    out[0] = 13; out[1] = 8; // scope and stats support, not full upstream v13
     out[2] = 16; out[3] = tcp_slot_count_(); // include empty slots and reserved Public slot
     memcpy(out + 8, "29 Nov 2026", 11);
     memcpy(out + 20, "ESPHome MeshCore", 16);
@@ -955,7 +964,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (data[0] == 30) { tcp_contact_frame_(3, tcp_contacts_[idx]); break; }
       if (data[0] == 13) { tcp_contacts_[idx].path_len = 0xff; tcp_contacts_[idx].lastmod = rtc_clock_.getCurrentTimeUnique(); }
       else {
-        tcp_direct_inbox_.erase(std::remove_if(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(), [&](const TcpDirect &msg) { return memcmp(msg.key, tcp_contacts_[idx].key, 6) == 0; }), tcp_direct_inbox_.end());
+        tcp_direct_inbox_.erase(std::remove_if(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(), [&](const TcpDirect &msg) { return memcmp(msg.key, tcp_contacts_[idx].key, 32) == 0; }), tcp_direct_inbox_.end());
         tcp_contacts_.erase(tcp_contacts_.begin() + idx); tcp_messages_changed_();
       }
       tcp_contacts_changed_(); ok(); break;
@@ -1159,7 +1168,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       uint32_t now = millis();
       if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
       std::string msg(reinterpret_cast<const char *>(data + 7), len - 7);
-      if (send_text_message(ch->name, msg, ts, &tcp_scope_)) { tcp_last_send_ = now; ok(); }
+      if (send_text_message(ch->name, msg, ts, tcp_effective_scope_())) { tcp_last_send_ = now; ok(); }
       else err(6);
       break;
     }
@@ -1203,23 +1212,68 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       out[0] = 23; put32(5, 19000); tcp_frame_(out, 9); break;
     case 59:
       out[0] = 25; tcp_frame_(out, 3); break;
-    case 54: { // Temporary application scope, constrained to configured regions.
+    case 54: {
       if (len == 2 && (data[1] == 0 || data[1] == 1)) {
-        memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); ok(); break;
+        memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); tcp_unscoped_ = data[1] == 1; ok(); break;
       }
       if (len != 18 || data[1] != 0) { err(6); break; }
+      TransportKey requested{}; memcpy(requested.key, data + 2, 16);
+      if (requested.isNull()) { tcp_scope_ = requested; tcp_unscoped_ = false; ok(); break; }
       bool matched = false;
-      for (const auto &key : region_keys_) {
-        if (memcmp(key.key, data + 2, 16) == 0) {
-          tcp_scope_ = key; matched = true; break;
+      for (const auto &key : region_keys_) if (memcmp(key.key, requested.key, 16) == 0) { tcp_scope_ = key; matched = true; break; }
+      if (matched) { tcp_unscoped_ = false; ok(); }
+      else { memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); tcp_unscoped_ = false; err(6); }
+      break;
+    }
+    case 63: {
+      if (len == 1) { tcp_default_scope_name_.clear(); tcp_default_scope_ = TransportKey{}; ok(); break; }
+      if (len != 48) { err(6); break; }
+      const size_t n = strnlen(reinterpret_cast<const char *>(data + 1), 31);
+      if (!n || n == 31) { err(6); break; }
+      std::string name(reinterpret_cast<const char *>(data + 1), n);
+      if (name[0] != '#') name.insert(name.begin(), '#');
+      bool matched = false;
+      for (size_t i = 0; i < region_keys_.size(); ++i) {
+        if (name == region_names_[i] && memcmp(data + 32, region_keys_[i].key, 16) == 0) {
+          tcp_default_scope_ = region_keys_[i]; tcp_default_scope_name_.assign(reinterpret_cast<const char *>(data + 1), n); matched = true; break;
         }
       }
-      if (matched) ok();
-      else { memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); err(6); }
+      if (matched) ok(); else err(6);
       break;
     }
     case 64:
-      out[0] = 28; tcp_frame_(out, 1); break;
+      out[0] = 28;
+      if (tcp_default_scope_name_.empty()) tcp_frame_(out, 1);
+      else { memcpy(out + 1, tcp_default_scope_name_.data(), tcp_default_scope_name_.size()); memcpy(out + 32, tcp_default_scope_.key, 16); tcp_frame_(out, 48); }
+      break;
+    case 56: {
+      if (len != 2) { err(6); break; }
+      out[0] = 24; out[1] = data[1];
+      if (data[1] == 0) {
+        uint16_t mv = board_.getBattMilliVolts();
+        memcpy(out + 2, &mv, 2); put32(4, millis() / 1000);
+        uint16_t errors = mesh_->_err_flags; memcpy(out + 8, &errors, 2);
+        out[10] = static_cast<uint8_t>(packet_mgr_->getOutboundTotal()); tcp_frame_(out, 11);
+      } else if (data[1] == 1) {
+        int16_t noise = radio_wrapper_->getNoiseFloor(); memcpy(out + 2, &noise, 2);
+        out[4] = static_cast<uint8_t>(static_cast<int8_t>(radio_wrapper_->getLastRSSI()));
+        out[5] = static_cast<uint8_t>(static_cast<int8_t>(radio_wrapper_->getLastSNR() * 4));
+        put32(6, mesh_->getTotalAirTime() / 1000); put32(10, mesh_->getReceiveAirTime() / 1000); tcp_frame_(out, 14);
+      } else if (data[1] == 2) {
+        put32(2, radio_wrapper_->getPacketsRecv()); put32(6, radio_wrapper_->getPacketsSent());
+        put32(10, mesh_->getNumSentFlood()); put32(14, mesh_->getNumSentDirect());
+        put32(18, mesh_->getNumRecvFlood()); put32(22, mesh_->getNumRecvDirect());
+        put32(26, radio_wrapper_->getPacketsRecvErrors()); tcp_frame_(out, 30);
+      } else err(6);
+      break;
+    }
+    case 28:
+      // No keep-alive connection table is implemented; requests use individual encrypted datagrams.
+      err(2); break;
+    case 29:
+      if (len != 33) { err(6); break; }
+      if (memcmp(data + 1, tcp_remote_.key, 32) == 0) tcp_remote_.command = 0;
+      ok(); break;
     case 23: case 24:
       out[0] = 15; tcp_frame_(out, 1); break; // no identity export or import
     default: err(1); break;
@@ -1231,7 +1285,7 @@ void MeshCoreComponent::on_message_received(const std::string &channel, const st
     ESP_LOGW(TAG, "Dropping invalid UTF-8 or binary chat payload (%u bytes)", (unsigned) payload.size());
     return;
   }
-  ESP_LOGD(TAG, "rx [%s]: '%s' rssi=%.1f snr=%.1f", channel.c_str(), payload.c_str(), rssi, snr);
+  ESP_LOGD(TAG, "rx [%s]: %u bytes rssi=%.1f snr=%.1f", channel.c_str(), (unsigned) payload.size(), rssi, snr);
   if (this->last_message_sensor_ != nullptr) {
     this->last_message_sensor_->publish_last_message(payload);
   }
@@ -1498,10 +1552,30 @@ void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, co
     stats.direct_dups = static_cast<SimpleMeshTables *>(getTables())->getNumDirectDups();
     stats.flood_dups = static_cast<SimpleMeshTables *>(getTables())->getNumFloodDups();
     stats.rx_airtime = getReceiveAirTime() / 1000;
+    stats.rx_errors = owner_->radio_wrapper_->getPacketsRecvErrors();
     memcpy(reply + 4, &stats, sizeof(stats));
     reply_len = 4 + sizeof(stats);
   } else if (data[4] == 3) {
     reply_len = 4 + owner_->make_telemetry_(reply + 4, sizeof(reply) - 4);
+  } else if (data[4] == 6 && len >= 11 && data[5] == 0 && data[10] >= 1 && data[10] <= 32 && data[9] <= 3) {
+    uint16_t offset; memcpy(&offset, data + 7, 2);
+    const uint8_t count = data[6], order = data[9], prefix = data[10];
+    const uint32_t now = millis();
+    std::vector<const MeshCoreComponent::Neighbor *> active;
+    for (const auto &n : owner_->neighbors_) if (now - n.seen < 7200000U) active.push_back(&n);
+    std::sort(active.begin(), active.end(), [now, order](const auto *a, const auto *b) {
+      if (order == 0) return now - a->seen < now - b->seen;
+      if (order == 1) return now - a->seen > now - b->seen;
+      if (order == 2) return a->snr > b->snr;
+      return a->snr < b->snr;
+    });
+    uint16_t total = active.size(), returned = 0; size_t pos = 8;
+    for (size_t i = offset; i < active.size() && returned < count && pos + prefix + 5 <= sizeof(reply); ++i) {
+      const auto *n = active[i]; memcpy(reply + pos, n->key, prefix); pos += prefix;
+      uint32_t age = (now - n->seen) / 1000; memcpy(reply + pos, &age, 4); pos += 4;
+      reply[pos++] = static_cast<uint8_t>(n->snr); ++returned;
+    }
+    memcpy(reply + 4, &total, 2); memcpy(reply + 6, &returned, 2); reply_len = pos;
   } else if (data[4] == 7) {
     int n = snprintf(reinterpret_cast<char *>(reply + 4), sizeof(reply) - 4, "ESPHome MeshCore\n%.64s\n", owner_->node_name().c_str());
     if (n > 0) reply_len = 4 + std::min(static_cast<size_t>(n), sizeof(reply) - 5);
@@ -1561,6 +1635,7 @@ void MeshCoreComponent::add_region(const std::string &name) {
   sha.update(canonical.data(), canonical.size());
   sha.finalize(key.key, sizeof(key.key));
   region_keys_.push_back(key);
+  region_names_.push_back(canonical);
 }
 
 void MeshCoreComponent::note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr) {
