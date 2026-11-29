@@ -498,6 +498,9 @@ async def to_code(config):
         Path(__file__).resolve().parent.parent.parent / "libs"
     )
     cg.add_platformio_option("lib_extra_dirs", [str(ed25519_lib_path)])
+    # MeshCore ESP32Board.cpp expects target.h from a standalone board variant.
+    compat_path = Path(__file__).resolve().parent.parent.parent / "compat" / "meshcore"
+    cg.add_build_flag(f'-I"{compat_path}"')
 
     # Re-enable the Arduino bundled libraries we need. Since ESPHome
     # 2026.2 the ESP32 Arduino build disables all of them by default and
