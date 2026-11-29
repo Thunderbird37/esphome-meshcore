@@ -1019,12 +1019,14 @@ void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
 
   std::string channel_name = "Unknown";
   for (const auto &ch : this->owner_->channels()) {
-    if (memcmp(ch.channel.hash, channel.hash, PATH_HASH_SIZE) == 0) {
+    if (memcmp(ch.channel.hash, channel.hash, PATH_HASH_SIZE) == 0 &&
+        memcmp(ch.channel.secret, channel.secret, sizeof(ch.channel.secret)) == 0) {
       channel_name = ch.name;
       break;
     }
   }
 
+  if (channel_name == "Unknown") return;
   this->owner_->queue_tcp_chat(channel_name, payload, sender_ts, static_cast<int8_t>(packet->getSNR() * 4), packet->isRouteFlood() ? packet->path_len : 0xff);
   this->owner_->on_message_received(channel_name, payload, rssi, snr);
 }
