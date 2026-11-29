@@ -187,6 +187,20 @@ sensor:
       name: Mesh Radio RX Packets
     radio_rx_errors:
       name: Mesh Radio RX Errors
+    radio_crc_errors:
+      name: Mesh Radio CRC Errors
+    radio_header_errors:
+      name: Mesh Radio Header Errors
+    radio_spi_errors:
+      name: Mesh Radio SPI Errors
+    radio_other_errors:
+      name: Mesh Radio Other RX Errors
+    radio_rx_start_errors:
+      name: Mesh Radio RX Start Errors
+    radio_last_error:
+      name: Mesh Radio Last Radio Error
+    radio_last_error_uptime:
+      name: Mesh Radio Last Radio Error Uptime
     tx_zero_hop_adverts_queued:
       name: Mesh Zero-Hop Adverts Queued
     tx_flood_adverts_queued:
@@ -282,3 +296,7 @@ Repeaters send a local zero-hop advert on boot, not a multi-hop flood. The indep
 ### Active nearby-node discovery
 
 The optional HA button above sends a standard MeshCore v1.17.1 zero-hop repeater discovery request, not a flood or frequency sweep. Native TCP command 55 accepts standard discovery requests (full/prefix-only key, filter and optional since); matching responses are returned via push 0x8e. App UI support still requires real client verification. One scan per minute, 60-second response window, at most 32 distinct results. An enabled repeater replies to unfiltered local requests at most once per 30 seconds, with random delay. No automatic scans. Results show key prefix, local RSSI, local SNR and remote-reported SNR; remote RSSI is not in the protocol. Full repeater-key responses also appear in the neighbor observation list, marked unverified; prefix-only replies remain in scan results. Discovery replies are unsigned, do not add trusted contacts or authorize remote access. Names require a previously known identity; signed adverts remain the trusted contact source. HA results are reset on next scan or reboot; summaries are capped at 250 bytes, full per-reply details are in logs. Zero replies are not proof that no RF neighbors exist.
+
+### Radio receive diagnostics
+
+Radio counters are explicitly reset at startup to fix the uninitialized upstream `n_recv_errors`. Optional diagnostic sensors classify actual nonzero RadioLib return values from `readData` and no-argument `startReceive`: CRC (-7), header (-24), SPI command timeout/invalid/failed (-705/-706/-707), other errors. RX start errors are an overlapping subset, not an extra class. The existing `radio_rx_errors` counts failed packet reads only; it need not equal the sum of all classified errors if receive startup fails. Header IRQs that do not produce a RadioLib error return are not counted. Last error is 0 until the first failure; last error uptime is unknown until then (seconds since ESP boot, wraps with millis). Logs include uptime in ms and are limited to one warning per five seconds; intervening errors are counted and the number suppressed is logged with the next warning. HA statistics update every minute. The RF profile and receive state machine are unchanged.
