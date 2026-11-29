@@ -19,6 +19,7 @@ import base64
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation, pins
+from esphome.components import sensor
 from esphome.core import CORE
 from esphome.const import (
     CONF_CS_PIN,
@@ -388,8 +389,14 @@ CONFIG_SCHEMA = cv.All(
                 cv.Required("allowed_client"): _tcp_client_ip,
                 cv.Optional("port", default=5000): cv.int_range(min=1024, max=65535),
                 cv.Optional("allow_channel_edits", default=True): cv.boolean,
+                cv.Optional("persist_messages", default=False): cv.boolean,
             }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
+            cv.Optional("telemetry"): cv.Schema({
+                cv.Optional("temperature"): cv.use_id(sensor.Sensor),
+                cv.Optional("humidity"): cv.use_id(sensor.Sensor),
+                cv.Optional("pressure"): cv.use_id(sensor.Sensor),
+            }),
             cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_ADVERT, default=5): cv.int_range(min=0, max=63),
@@ -432,6 +439,11 @@ async def to_code(config):
     if tcp := config.get(CONF_TCP_COMPANION):
         cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
         cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
+        cg.add(var.set_tcp_persist_messages(tcp["persist_messages"]))
+    if telem := config.get("telemetry"):
+        for name in ("temperature", "humidity", "pressure"):
+            if name in telem:
+                cg.add(getattr(var, f"set_telemetry_{name}")(await cg.get_variable(telem[name])))
     if CONF_REMOTE_PASSWORD in config:
         cg.add(var.set_remote_password(config[CONF_REMOTE_PASSWORD]))
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
