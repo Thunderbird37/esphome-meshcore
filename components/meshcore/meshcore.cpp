@@ -540,7 +540,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   if (data[0] == 22 && len >= 2) {
     tcp_app_version_ = data[1];
     out[0] = 13; out[1] = 3; // intentionally limited protocol feature set
-    out[2] = 0; out[3] = channels_.size();
+    out[2] = 0; out[3] = std::max<size_t>(8, channels_.size()); // include empty channel slots
     memcpy(out + 8, "29 Nov 2026", 11);
     memcpy(out + 20, "ESPHome MeshCore", 16);
     memcpy(out + 60, "TCP experimental", 16);
@@ -553,7 +553,11 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
     out[2] = LORA_TX_POWER;
     out[3] = 22;
     memcpy(out + 4, mesh_->self_id.pub_key, PUB_KEY_SIZE);
-    // GPS omitted; no location broadcast by TCP handshake.
+    // Report only the explicitly configured YAML location to the allowed client.
+    if (gps_valid_) {
+      put32(36, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lat_ * 1000000.0))));
+      put32(40, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lng_ * 1000000.0))));
+    }
     out[47] = 1; // manual contacts
     put32(48, static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f));
     put32(52, static_cast<uint32_t>(LORA_BW * 1000 + 0.5f));
@@ -597,13 +601,53 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       }
       break;
     }
+    case 14: { // Confirm GPS settings, but never enable RF location sharing from onboarding.
+      if (len != 9 && len != 13) { err(6); break; }
+      int32_t lat, lon;
+      memcpy(&lat, data + 1, 4);
+      memcpy(&lon, data + 5, 4);
+      if (lat < -90000000 || lat > 90000000 || lon < -180000000 || lon > 180000000) { err(6); break; }
+      const int32_t configured_lat = gps_valid_ ? static_cast<int32_t>(std::lround(gps_lat_ * 1000000.0)) : 0;
+      const int32_t configured_lon = gps_valid_ ? static_cast<int32_t>(std::lround(gps_lng_ * 1000000.0)) : 0;
+      if (std::abs(static_cast<int64_t>(lat) - configured_lat) <= 1 &&
+          std::abs(static_cast<int64_t>(lon) - configured_lon) <= 1) {
+        ESP_LOGI(TAG, "TCP companion confirmed YAML GPS settings");
+        ok();
+      } else {
+        ESP_LOGW(TAG, "TCP GPS request differs from YAML; location not changed");
+        err(6);
+      }
+      break;
+    }
     case 31: {
-      if (len < 2 || data[1] >= channels_.size()) { err(2); break; }
-      const auto &ch = channels_[data[1]];
+      if (len < 2 || data[1] >= std::max<size_t>(8, channels_.size())) { err(2); break; }
       out[0] = 18; out[1] = data[1];
-      memcpy(out + 2, ch.name, std::min<size_t>(strnlen(ch.name, sizeof(ch.name)), 31));
-      memcpy(out + 34, ch.channel.secret, 16);
+      if (data[1] < channels_.size()) {
+        const auto &ch = channels_[data[1]];
+        memcpy(out + 2, ch.name, std::min<size_t>(strnlen(ch.name, sizeof(ch.name)), 31));
+        memcpy(out + 34, ch.channel.secret, 16);
+      }
+      // Empty slots use the normal zero-filled channel info response.
       tcp_frame_(out, 50); break;
+    }
+    case 39: { // Local telemetry request, upstream CayenneLPP response.
+      if (len != 4) { err(2); break; }
+      out[0] = 0x8b;
+      memcpy(out + 2, mesh_->self_id.pub_key, 6);
+      size_t pos = 8;
+      auto lpp16 = [&](uint8_t type, uint16_t value) {
+        out[pos++] = 1; // TELEM_CHANNEL_SELF
+        out[pos++] = type;
+        out[pos++] = static_cast<uint8_t>(value >> 8);
+        out[pos++] = static_cast<uint8_t>(value);
+      };
+      const uint16_t mv = board_.getBattMilliVolts();
+      if (mv) lpp16(0x74, static_cast<uint16_t>(mv / 10));
+      const float temp = board_.getMCUTemperature();
+      if (std::isfinite(temp) && temp >= -3276.8f && temp <= 3276.7f)
+        lpp16(0x67, static_cast<uint16_t>(static_cast<int16_t>(std::lround(temp * 10))));
+      tcp_frame_(out, pos);
+      break;
     }
     case 3: {
       if (len < 8 || data[1] != TXT_TYPE_PLAIN || data[2] >= channels_.size()) { err(6); break; }
