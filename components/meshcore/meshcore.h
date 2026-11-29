@@ -59,6 +59,7 @@ class EsphomeMesh : public mesh::Mesh {
                            int max_matches) override;
   void onGroupDataRecv(mesh::Packet *packet, uint8_t type, const mesh::GroupChannel &channel,
                        uint8_t *data, size_t len) override;
+  void onControlDataRecv(mesh::Packet *packet) override;
   void onTraceRecv(mesh::Packet *packet, uint32_t tag, uint32_t auth_code, uint8_t flags,
                    const uint8_t *path_snrs, const uint8_t *path_hashes,
                    uint8_t path_len) override;
@@ -92,6 +93,8 @@ class MeshCoreTextSensor : public Component {
  public:
   void set_last_message(text_sensor::TextSensor *s) { this->last_message_ = s; }
   void set_neighbor_summary(text_sensor::TextSensor *s) { neighbor_summary_ = s; }
+  void set_discovery_summary(text_sensor::TextSensor *s) { discovery_summary_ = s; }
+  void publish_discovery_summary(const std::string &v) { if (discovery_summary_) discovery_summary_->publish_state(v); }
   void publish_neighbor_summary(const std::string &v) { if (neighbor_summary_) neighbor_summary_->publish_state(v); }
   void publish_last_message(const std::string &payload) {
     if (this->last_message_ != nullptr) {
@@ -102,12 +105,15 @@ class MeshCoreTextSensor : public Component {
  protected:
   text_sensor::TextSensor *last_message_{nullptr};
   text_sensor::TextSensor *neighbor_summary_{nullptr};
+  text_sensor::TextSensor *discovery_summary_{nullptr};
 };
 
 /// Bundle of optional numeric sensors exposed by the meshcore hub.
 class MeshCoreSensorBundle : public Component {
  public:
   void set_rssi_sensor(sensor::Sensor *s) { this->rssi_ = s; }
+  void set_discovery_results_sensor(sensor::Sensor *s) { discovery_results_ = s; }
+  void publish_discovery_results(float v) { if (discovery_results_) discovery_results_->publish_state(v); }
   void set_rx_adverts_sensor(sensor::Sensor *s) { rx_adverts_ = s; }
   void publish_rx_adverts(float v) { if (rx_adverts_) rx_adverts_->publish_state(v); }
   void set_rx_channel_messages_sensor(sensor::Sensor *s) { rx_channel_messages_ = s; }
@@ -155,6 +161,7 @@ class MeshCoreSensorBundle : public Component {
 
  protected:
   sensor::Sensor *rssi_{nullptr};
+  sensor::Sensor *discovery_results_{nullptr};
   sensor::Sensor *rx_packets_{nullptr};
   sensor::Sensor *rx_adverts_{nullptr};
   sensor::Sensor *rx_channel_messages_{nullptr};
@@ -209,7 +216,8 @@ class MeshCoreComponent : public Component {
   bool allow_forward(const mesh::Packet *packet);
   void set_forwarding_enabled(bool enabled) { forwarding_enabled_ = enabled; }
   bool forwarding_enabled() const { return repeater_ && forwarding_enabled_; }
-  void note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr);
+  void note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr, bool from_discovery = false);
+  bool discover_repeaters();
   void publish_stats_();
   uint32_t forward_allowed() const { return forward_allowed_; }
   uint32_t forward_denied() const { return forward_denied_; }
@@ -349,7 +357,15 @@ class MeshCoreComponent : public Component {
    const TransportKey *tcp_effective_scope_() const;
    uint32_t forward_allowed_{0}, forward_denied_{0};
    bool forwarding_enabled_{true};
-   struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; };
+   struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; bool discovery_only; };
+   struct DiscoveryResult { uint8_t key[32]; uint8_t key_len, type; int16_t rssi; int8_t local_snr, remote_snr; };
+   std::vector<DiscoveryResult> discovery_results_;
+   bool discovery_active_{false}, discovery_started_{false}, discovery_from_app_{false}, discovery_replied_{false};
+   uint32_t discovery_started_ms_{0}, discovery_reply_ms_{0}, discovery_tag_{0};
+   uint8_t discovery_filter_{0};
+   bool start_discovery_(const uint8_t *payload, size_t len, bool from_app);
+   void receive_control_(mesh::Packet *packet);
+   void publish_discovery_();
    std::vector<Neighbor> neighbors_;
    uint32_t last_stats_ms_{0}, last_tx_airtime_{0}, stats_start_ms_{0};
    uint32_t zero_hop_advert_interval_sec_{14400}, flood_advert_interval_sec_{172800};
