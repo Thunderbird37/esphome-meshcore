@@ -108,6 +108,20 @@ class MeshCoreTextSensor : public Component {
 class MeshCoreSensorBundle : public Component {
  public:
   void set_rssi_sensor(sensor::Sensor *s) { this->rssi_ = s; }
+  void set_rx_adverts_sensor(sensor::Sensor *s) { rx_adverts_ = s; }
+  void publish_rx_adverts(float v) { if (rx_adverts_) rx_adverts_->publish_state(v); }
+  void set_rx_channel_messages_sensor(sensor::Sensor *s) { rx_channel_messages_ = s; }
+  void publish_rx_channel_messages(float v) { if (rx_channel_messages_) rx_channel_messages_->publish_state(v); }
+  void set_rx_direct_messages_sensor(sensor::Sensor *s) { rx_direct_messages_ = s; }
+  void publish_rx_direct_messages(float v) { if (rx_direct_messages_) rx_direct_messages_->publish_state(v); }
+  void set_tx_zero_hop_adverts_queued_sensor(sensor::Sensor *s) { tx_zero_hop_adverts_queued_ = s; }
+  void publish_tx_zero_hop_adverts_queued(float v) { if (tx_zero_hop_adverts_queued_) tx_zero_hop_adverts_queued_->publish_state(v); }
+  void set_tx_flood_adverts_queued_sensor(sensor::Sensor *s) { tx_flood_adverts_queued_ = s; }
+  void publish_tx_flood_adverts_queued(float v) { if (tx_flood_adverts_queued_) tx_flood_adverts_queued_->publish_state(v); }
+  void set_radio_rx_packets_sensor(sensor::Sensor *s) { radio_rx_packets_ = s; }
+  void publish_radio_rx_packets(float v) { if (radio_rx_packets_) radio_rx_packets_->publish_state(v); }
+  void set_radio_rx_errors_sensor(sensor::Sensor *s) { radio_rx_errors_ = s; }
+  void publish_radio_rx_errors(float v) { if (radio_rx_errors_) radio_rx_errors_->publish_state(v); }
   void set_rx_packets_sensor(sensor::Sensor *s) { rx_packets_ = s; }
   void publish_rx_packets(float v) { if (rx_packets_ != nullptr) rx_packets_->publish_state(v); }
   void set_tx_packets_sensor(sensor::Sensor *s) { tx_packets_ = s; }
@@ -142,6 +156,13 @@ class MeshCoreSensorBundle : public Component {
  protected:
   sensor::Sensor *rssi_{nullptr};
   sensor::Sensor *rx_packets_{nullptr};
+  sensor::Sensor *rx_adverts_{nullptr};
+  sensor::Sensor *rx_channel_messages_{nullptr};
+  sensor::Sensor *rx_direct_messages_{nullptr};
+  sensor::Sensor *tx_zero_hop_adverts_queued_{nullptr};
+  sensor::Sensor *tx_flood_adverts_queued_{nullptr};
+  sensor::Sensor *radio_rx_packets_{nullptr};
+  sensor::Sensor *radio_rx_errors_{nullptr};
   sensor::Sensor *tx_packets_{nullptr};
   sensor::Sensor *forward_allowed_{nullptr};
   sensor::Sensor *forward_denied_{nullptr};
@@ -203,9 +224,9 @@ class MeshCoreComponent : public Component {
    void set_owner_serial(const std::string &serial) { this->owner_serial_ = serial; }
    void set_owner_model(const std::string &model) { this->owner_model_ = model; }
    bool is_repeater() const { return this->repeater_; }
-   /// Period in seconds between automatic self-adverts in repeater mode.
-   /// 0 means advert only at boot. Companion role ignores this.
-   void set_advert_interval(uint32_t seconds) { this->advert_interval_sec_ = seconds; }
+   void set_zero_hop_advert_interval(uint32_t seconds) { zero_hop_advert_interval_sec_ = seconds; }
+   void set_flood_advert_interval(uint32_t seconds) { flood_advert_interval_sec_ = seconds; }
+   void set_neighbor_timeout(uint32_t seconds) { neighbor_timeout_ms_ = seconds * 1000U; }
 
   void set_last_message_sensor(MeshCoreTextSensor *s) { this->last_message_sensor_ = s; }
   void set_sensor_bundle(MeshCoreSensorBundle *b) { this->sensors_ = b; }
@@ -331,14 +352,13 @@ class MeshCoreComponent : public Component {
    struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; };
    std::vector<Neighbor> neighbors_;
    uint32_t last_stats_ms_{0}, last_tx_airtime_{0}, stats_start_ms_{0};
-   // How often a repeater re-broadcasts its self-advert. 0 = boot only.
-   // Default 1800 s (30 min) matches upstream simple_repeater's
-   // duty-cycle-conscious cadence. Companion role ignores this.
-   uint32_t advert_interval_sec_{1800};
-   uint32_t last_advert_ms_{0};
-   // After a failed advert (pool exhausted), don't retry until this
-   // timestamp. Prevents log spam when the pool is temporarily full.
-   uint32_t advert_retry_after_ms_{0};
+   uint32_t zero_hop_advert_interval_sec_{14400}, flood_advert_interval_sec_{172800};
+   uint32_t neighbor_timeout_ms_{259200000U};
+   uint32_t last_zero_hop_advert_ms_{0}, last_flood_advert_ms_{0};
+   uint32_t zero_hop_retry_ms_{0}, flood_retry_ms_{0};
+   bool zero_hop_retry_pending_{false}, flood_retry_pending_{false};
+   uint32_t rx_adverts_{0}, rx_channel_messages_{0}, rx_direct_messages_{0};
+   uint32_t tx_zero_hop_adverts_queued_{0}, tx_flood_adverts_queued_{0};
   // Optional hex-encoded static identity from YAML. When non-empty,
   // wins over whatever's cached in NVS.
   std::string static_identity_hex_;
