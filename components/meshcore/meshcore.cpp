@@ -70,6 +70,13 @@ void MeshCoreComponent::setup() {
   const int preamble = (LORA_SF <= 8) ? 32 : 16;
 
 #if defined(USE_SX1262)
+#if defined(ESPHOME_MESHCORE_RXEN) && defined(ESPHOME_MESHCORE_TXEN)
+  // RadioLib drives both pins low in idle and selects one during RX/TX.
+  pinMode(ESPHOME_MESHCORE_RXEN, OUTPUT);
+  pinMode(ESPHOME_MESHCORE_TXEN, OUTPUT);
+  digitalWrite(ESPHOME_MESHCORE_RXEN, LOW);
+  digitalWrite(ESPHOME_MESHCORE_TXEN, LOW);
+#endif
   float tcxo = SX126X_DIO3_TCXO_VOLTAGE;
   int16_t status = this->radio_->begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR,
                                        RADIOLIB_SX126X_SYNC_WORD_PRIVATE,
@@ -108,7 +115,16 @@ void MeshCoreComponent::setup() {
   // CRC + any radio-family-specific tunings that std_init applied.
   this->radio_->setCRC(1);
 #if defined(USE_SX1262)
-#ifdef SX126X_DIO2_AS_RF_SWITCH
+#if defined(ESPHOME_MESHCORE_RXEN) && defined(ESPHOME_MESHCORE_TXEN)
+  this->radio_->setDio2AsRfSwitch(false);
+#if ESPHOME_MESHCORE_RF_SWAP
+  this->radio_->setRfSwitchPins(ESPHOME_MESHCORE_TXEN, ESPHOME_MESHCORE_RXEN);
+#else
+  this->radio_->setRfSwitchPins(ESPHOME_MESHCORE_RXEN, ESPHOME_MESHCORE_TXEN);
+#endif
+  ESP_LOGCONFIG(TAG, "External RF switch: RXEN=%d TXEN=%d swapped=%d",
+                ESPHOME_MESHCORE_RXEN, ESPHOME_MESHCORE_TXEN, ESPHOME_MESHCORE_RF_SWAP);
+#elif defined(SX126X_DIO2_AS_RF_SWITCH)
   this->radio_->setDio2AsRfSwitch(SX126X_DIO2_AS_RF_SWITCH);
 #endif
 #ifdef SX126X_RX_BOOSTED_GAIN
