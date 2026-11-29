@@ -11,6 +11,8 @@ reuse MeshCore's helpers verbatim instead of re-implementing radio init.
 
 from pathlib import Path
 
+import re
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation, pins
@@ -46,6 +48,18 @@ MeshCoreMessageTrigger = meshcore_ns.class_("MeshCoreMessageTrigger", automation
 
 CONF_RADIO = "radio"
 CONF_ROLE = "role"
+CONF_FLOOD_MAX = "flood_max"
+CONF_FLOOD_MAX_UNSCOPED = "flood_max_unscoped"
+CONF_FLOOD_MAX_ADVERT = "flood_max_advert"
+CONF_REGIONS = "regions"
+
+
+def _validate_region(value):
+    value = cv.string_strict(value)
+    if not re.fullmatch(r"#?[a-zA-Z0-9_.-]{1,29}", value):
+        raise cv.Invalid("Expected a public region name (optional # prefix)")
+    return value
+
 CONF_ADVERT_INTERVAL = "advert_interval"
 CONF_ON_MESSAGE = "on_message"
 CONF_SCLK_PIN = "sclk_pin"
@@ -304,6 +318,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
+            cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
+            cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
+            cv.Optional(CONF_FLOOD_MAX_ADVERT, default=5): cv.int_range(min=0, max=63),
+            cv.Optional(CONF_REGIONS, default=[]): cv.ensure_list(_validate_region),
             # How often a repeater re-broadcasts its self-advert. 0 =
             # advert only at boot. Companion role ignores this.
             cv.Optional(
@@ -337,6 +355,9 @@ async def to_code(config):
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
+    cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
+    for region in config[CONF_REGIONS]:
+        cg.add(var.add_region(region))
     cg.add(var.set_advert_interval(config[CONF_ADVERT_INTERVAL].total_seconds))
 
     if (private_key := config.get(CONF_PRIVATE_KEY)) is not None:
