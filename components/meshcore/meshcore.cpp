@@ -214,6 +214,10 @@ void MeshCoreComponent::start_mesh_() {
   this->pending_channels_.clear();
   this->pending_channels_.shrink_to_fit();
 
+  if (remote_enabled()) {
+    remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + node_name_));
+    remote_login_pref_.load(&remote_login_highwater_);
+  }
   this->mesh_->begin();
   this->ready_ = true;
   this->stats_start_ms_ = this->last_stats_ms_ = millis();
@@ -539,9 +543,117 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
 
 void EsphomeMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret,
                                  const mesh::Identity &sender, uint8_t *data, size_t len) {
-  // Anonymous requests are binary protocol messages (login, discovery, etc.),
-  // not chat. Never expose their contents or credentials to HA or logs.
-  ESP_LOGD(TAG, "Anonymous protocol request ignored (%u bytes)", (unsigned) len);
+  if (!owner_->remote_enabled() || len < 5 || packet->hasTransportCodes()) return;
+  const uint32_t now = millis();
+  if (remote_attempt_ms_ && now - remote_attempt_ms_ < 2000U) return;
+  remote_attempt_ms_ = now;
+  const auto &password = owner_->remote_password();
+  size_t n = strnlen(reinterpret_cast<const char *>(data + 4), len - 4);
+  if (n != password.size()) return;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; ++i) diff |= data[4+i] ^ static_cast<uint8_t>(password[i]);
+  if (diff) return;
+  uint32_t ts;
+  memcpy(&ts, data, 4);
+  if (!owner_->accept_remote_login_timestamp(ts)) return;
+  remote_peer_ = sender;
+  memcpy(remote_secret_, secret, PUB_KEY_SIZE);
+  remote_active_ = true;
+  remote_last_ts_ = ts;
+  remote_last_ms_ = now;
+  remote_path_len_ = 0xff;
+  uint8_t reply[13]{};
+  uint32_t reply_ts = getRTCClock()->getCurrentTimeUnique();
+  memcpy(reply, &reply_ts, 4);
+  reply[6] = 0; // no admin privilege
+  reply[7] = 1; // upstream PERM_ACL_READ_ONLY
+  getRNG()->random(reply + 8, 4);
+  reply[12] = 2;
+  reply_remote_(packet, sender, secret, reply, sizeof(reply));
+  ESP_LOGI(TAG, "Remote read-only login accepted");
+}
+
+bool MeshCoreComponent::accept_remote_login_timestamp(uint32_t ts) {
+  if (ts <= remote_login_highwater_) return false;
+  if (!remote_login_pref_.save(&ts) || !global_preferences->sync()) return false;
+  remote_login_highwater_ = ts;
+  return true;
+}
+
+void EsphomeMesh::reply_remote_(mesh::Packet *request, const mesh::Identity &peer, const uint8_t *secret, const uint8_t *data, size_t len) {
+  if (request->isRouteFlood()) {
+    auto *reply = createPathReturn(peer, secret, request->path, request->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
+    if (reply) sendFlood(reply, 300, request->getPathHashSize());
+  } else {
+    auto *reply = createDatagram(PAYLOAD_TYPE_RESPONSE, peer, secret, data, len);
+    if (!reply) return;
+    if (remote_path_len_ != 0xff) sendDirect(reply, remote_path_, remote_path_len_, 300);
+    else sendFlood(reply, 300, request->getPathHashSize());
+  }
+}
+
+int EsphomeMesh::searchPeersByHash(const uint8_t *hash) {
+  if (remote_active_ && millis() - remote_last_ms_ >= 1800000U) {
+    remote_active_ = false;
+    memset(remote_secret_, 0, sizeof(remote_secret_));
+  }
+  return owner_->remote_enabled() && remote_active_ && remote_peer_.isHashMatch(hash) ? 1 : 0;
+}
+
+void EsphomeMesh::getPeerSharedSecret(uint8_t *dest, int idx) {
+  if (idx == 0 && remote_active_) memcpy(dest, remote_secret_, PUB_KEY_SIZE);
+}
+
+bool EsphomeMesh::onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len) {
+  if (idx == 0 && remote_active_ && mesh::Packet::isValidPathLen(path_len))
+    remote_path_len_ = mesh::Packet::copyPath(remote_path_, path, path_len);
+  return false;
+}
+
+void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) {
+  if (idx != 0 || !remote_active_ || type != PAYLOAD_TYPE_REQ || len < 5 || packet->hasTransportCodes()) return;
+  uint32_t ts;
+  memcpy(&ts, data, 4);
+  if (ts <= remote_last_ts_) return;
+  remote_last_ts_ = ts;
+  remote_last_ms_ = millis();
+  uint8_t reply[150]{};
+  memcpy(reply, &ts, 4);
+  size_t reply_len = 0;
+  if (data[4] == 1) {
+    // MeshCore v1.17.1 RepeaterStats wire layout (little endian).
+    struct Stats {
+      uint16_t battery, queue;
+      int16_t noise, rssi;
+      uint32_t rx, tx, airtime, uptime, flood_tx, direct_tx, flood_rx, direct_rx;
+      uint16_t errors;
+      int16_t snr;
+      uint16_t direct_dups, flood_dups;
+      uint32_t rx_airtime, rx_errors;
+    } stats{};
+    static_assert(sizeof(Stats) == 56, "Unexpected repeater status layout");
+    stats.battery = owner_->remote_battery();
+    stats.queue = _mgr->getOutboundTotal();
+    stats.noise = _radio->getNoiseFloor();
+    stats.rssi = _radio->getLastRSSI();
+    stats.rx = getNumRecvFlood() + getNumRecvDirect();
+    stats.tx = getNumSentFlood() + getNumSentDirect();
+    stats.airtime = getTotalAirTime() / 1000;
+    stats.uptime = millis() / 1000;
+    stats.flood_tx = getNumSentFlood(); stats.direct_tx = getNumSentDirect();
+    stats.flood_rx = getNumRecvFlood(); stats.direct_rx = getNumRecvDirect();
+    stats.errors = _err_flags;
+    stats.snr = _radio->getLastSNR() * 4;
+    stats.direct_dups = static_cast<SimpleMeshTables *>(getTables())->getNumDirectDups();
+    stats.flood_dups = static_cast<SimpleMeshTables *>(getTables())->getNumFloodDups();
+    stats.rx_airtime = getReceiveAirTime() / 1000;
+    memcpy(reply + 4, &stats, sizeof(stats));
+    reply_len = 4 + sizeof(stats);
+  } else if (data[4] == 7) {
+    int n = snprintf(reinterpret_cast<char *>(reply + 4), sizeof(reply) - 4, "ESPHome MeshCore\\n%.64s\\n", owner_->node_name().c_str());
+    if (n > 0) reply_len = 4 + std::min(static_cast<size_t>(n), sizeof(reply) - 5);
+  }
+  if (reply_len) reply_remote_(packet, remote_peer_, secret, reply, reply_len);
 }
 
 int EsphomeMesh::searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel channels[],
