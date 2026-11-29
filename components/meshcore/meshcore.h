@@ -158,6 +158,9 @@ class MeshCoreComponent : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
+  void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
+  void queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path);
+  void on_shutdown() override;
   void set_remote_password(const std::string &password) { remote_password_ = password; }
   const std::string &remote_password() const { return remote_password_; }
   bool accept_remote_login_timestamp(uint32_t ts);
@@ -207,7 +210,7 @@ class MeshCoreComponent : public Component {
   /// Send `text` on the channel matching `channel_name`. Returns false
   /// if the mesh isn't ready, the channel name is not in the configured
   /// list, or the underlying flood fails.
-  bool send_text_message(const std::string &channel_name, const std::string &text);
+  bool send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp = 0);
 
   /// Adopt `mesh_timestamp` (UNIX epoch seconds, from a received packet)
   /// as our local RTC if it looks more accurate than what we have. The
@@ -229,7 +232,21 @@ class MeshCoreComponent : public Component {
   bool startup_pending_{false};
   bool load_or_create_identity_();
   void on_battery_sample_();
-  void send_self_advert_();
+  bool send_self_advert_(bool flood = true);
+  void tcp_loop_();
+  void tcp_close_client_();
+  void tcp_close_();
+  bool tcp_frame_(const uint8_t *data, size_t len);
+  void tcp_command_(const uint8_t *data, size_t len);
+  std::string tcp_allowed_client_;
+  uint16_t tcp_port_{5000};
+  int tcp_server_{-1}, tcp_client_{-1};
+  bool tcp_started_{false};
+  uint8_t tcp_app_version_{3};
+  uint32_t tcp_retry_ms_{0}, tcp_last_io_{0}, tcp_last_send_{0};
+  std::vector<uint8_t> tcp_rx_, tcp_tx_;
+  struct TcpChat { uint8_t channel, path; int8_t snr; uint32_t timestamp; std::string text; };
+  std::vector<TcpChat> tcp_inbox_;
 
    std::string node_name_{"esphome-mesh"};
    bool repeater_{false};
