@@ -56,6 +56,9 @@ CONF_BANDWIDTH = "bandwidth"
 CONF_TCXO_VOLTAGE = "tcxo_voltage"
 CONF_DIO2_AS_RF_SWITCH = "dio2_as_rf_switch"
 CONF_RX_BOOSTED_GAIN = "rx_boosted_gain"
+CONF_RXEN_PIN = "rxen_pin"
+CONF_TXEN_PIN = "txen_pin"
+CONF_RF_SWITCH_INVERTED = "rf_switch_inverted"
 CONF_SPREADING_FACTOR = "spreading_factor"
 CONF_CODING_RATE = "coding_rate"
 CONF_TX_POWER = "tx_power"
@@ -210,6 +213,20 @@ def _validate_framework(value):
 def _validate_radio_pins(config):
     """Per-radio sanity checks on which pins must / must not be set."""
     radio = config[CONF_RADIO]
+    has_rxen = CONF_RXEN_PIN in config
+    has_txen = CONF_TXEN_PIN in config
+    if has_rxen != has_txen:
+        raise cv.Invalid("rxen_pin and txen_pin must be configured together")
+    if has_rxen:
+        if radio not in SX126X_RADIOS:
+            raise cv.Invalid("External RF switch pins require SX1262")
+        if config[CONF_DIO2_AS_RF_SWITCH]:
+            raise cv.Invalid("External RF switch pins cannot be combined with dio2_as_rf_switch")
+        used = [config[k] for k in (CONF_SCLK_PIN, CONF_MISO_PIN, CONF_MOSI_PIN, CONF_CS_PIN, CONF_RESET_PIN, CONF_BUSY_PIN, CONF_DIO1_PIN) if k in config]
+        if config[CONF_RXEN_PIN] == config[CONF_TXEN_PIN] or any(config[k] in used for k in (CONF_RXEN_PIN, CONF_TXEN_PIN)):
+            raise cv.Invalid("RF switch pins must be distinct and not overlap radio pins")
+    elif config[CONF_RF_SWITCH_INVERTED]:
+        raise cv.Invalid("rf_switch_inverted requires rxen_pin and txen_pin")
     has_busy = CONF_BUSY_PIN in config
     has_dio0 = CONF_DIO0_PIN in config
     has_dio1 = CONF_DIO1_PIN in config
@@ -282,6 +299,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_TCXO_VOLTAGE, default=1.6): cv.float_range(min=0.0, max=3.3),
             cv.Optional(CONF_DIO2_AS_RF_SWITCH, default=False): cv.boolean,
             cv.Optional(CONF_RX_BOOSTED_GAIN, default=False): cv.boolean,
+            cv.Optional(CONF_RXEN_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_TXEN_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
             # How often a repeater re-broadcasts its self-advert. 0 =
@@ -391,6 +411,10 @@ async def to_code(config):
         # boosted RX gain.
         flags["P_LORA_BUSY"] = config[CONF_BUSY_PIN]
         flags["SX126X_DIO3_TCXO_VOLTAGE"] = f"{config[CONF_TCXO_VOLTAGE]:.2f}f"
+        if CONF_RXEN_PIN in config:
+            flags["ESPHOME_MESHCORE_RXEN"] = config[CONF_RXEN_PIN]
+            flags["ESPHOME_MESHCORE_TXEN"] = config[CONF_TXEN_PIN]
+            flags["ESPHOME_MESHCORE_RF_SWAP"] = int(config[CONF_RF_SWITCH_INVERTED])
         if config[CONF_DIO2_AS_RF_SWITCH]:
             flags["SX126X_DIO2_AS_RF_SWITCH"] = "true"
         if config[CONF_RX_BOOSTED_GAIN]:
