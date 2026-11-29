@@ -10,6 +10,8 @@
 
 #include <Utils.h>
 #include <helpers/AdvertDataHelpers.h>
+#include <helpers/RoutingPolicy.h>
+#include <SHA256.h>
 
 namespace esphome {
 namespace meshcore {
@@ -292,6 +294,9 @@ void MeshCoreComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Channels configured: %u", (unsigned) this->channels_.size());
   ESP_LOGCONFIG(TAG, "  Role: %s", this->repeater_ ? "repeater" : "companion");
   if (this->repeater_) {
+    ESP_LOGCONFIG(TAG, "  Flood limits: all=%u unscoped=%u advert=%u; regions=%u", flood_max_, flood_max_unscoped_, flood_max_advert_, (unsigned) region_keys_.size());
+  }
+  if (this->repeater_) {
     if (this->advert_interval_sec_ > 0) {
       ESP_LOGCONFIG(TAG, "  Advert interval: %u s", (unsigned) this->advert_interval_sec_);
     } else {
@@ -427,6 +432,7 @@ void MeshCoreComponent::bump_rtc_from_mesh(uint32_t mesh_timestamp) {
 }
 
 void MeshCoreComponent::send_self_advert_() {
+  if (!this->ready_ || !this->mesh_) return;
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
   AdvertDataBuilder builder = this->gps_valid_
@@ -550,16 +556,42 @@ void EsphomeMesh::onTraceRecv(mesh::Packet *packet, uint32_t tag, uint32_t auth_
   }
 }
 
-bool EsphomeMesh::allowPacketForward(const mesh::Packet *packet) {
-  // companion role: never forward (upstream default).
-  // repeater role: forward; the dispatcher's dedup tables, path-length
-  // ceiling (MAX_PATH_SIZE), and air-time budget keep things sane.
-  const bool ok = this->owner_->is_repeater();
-  if (ok) {
-    ESP_LOGD(TAG, "fwd: type=%u path_len=%u",
-             (unsigned) packet->getPayloadType(), (unsigned) packet->path_len);
+void MeshCoreComponent::add_region(const std::string &name) {
+  const std::string canonical = name[0] == '#' ? name : "#" + name;
+  TransportKey key{};
+  SHA256 sha;
+  sha.update(canonical.data(), canonical.size());
+  sha.finalize(key.key, sizeof(key.key));
+  region_keys_.push_back(key);
+}
+
+bool MeshCoreComponent::allow_forward(const mesh::Packet *packet) {
+  if (!repeater_) return false;
+  bool allowed = true;
+  if (packet->isRouteFlood()) {
+    allowed = !mesh::isFloodHopLimitExceeded(packet, flood_max_, flood_max_unscoped_, flood_max_advert_);
+    if (allowed && packet->hasTransportCodes()) {
+      allowed = false;
+      for (const auto &key : region_keys_) {
+        if (key.calcTransportCode(packet) == packet->transport_codes[0]) {
+          allowed = true;
+          break;
+        }
+      }
+    }
   }
-  return ok;
+  if (allowed) {
+    ++forward_allowed_;
+    ESP_LOGD(TAG, "fwd allowed: type=%u hops=%u", (unsigned) packet->getPayloadType(), (unsigned) packet->getPathHashCount());
+  } else {
+    ++forward_denied_;
+    ESP_LOGD(TAG, "fwd denied: type=%u hops=%u", (unsigned) packet->getPayloadType(), (unsigned) packet->getPathHashCount());
+  }
+  return allowed;
+}
+
+bool EsphomeMesh::allowPacketForward(const mesh::Packet *packet) {
+  return this->owner_->allow_forward(packet);
 }
 
 void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
