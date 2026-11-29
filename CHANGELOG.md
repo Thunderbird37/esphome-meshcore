@@ -13,3 +13,5 @@ Earlier TCP onboarding and channel listing were verified on a single device. New
 - Separate zero-hop (4h) and flood (48h) schedules, local-only boot advert, configurable neighbor lifetime (72h), last-heard age, raw radio RX/error and accepted advert/chat diagnostics; preserve legacy explicit flood interval alias. Fix sample forwarding switch startup mode.
 
 - Standard zero-hop nearby-node discovery via TCP and HA, rate-limited repeater replies, bounded scan results with local RSSI and both SNR directions, unverified neighbor observations. App and RF acceptance pending.
+
+- Initialize upstream radio error statistics and expose classified RadioLib RX failures, last code and uptime; no changes to RF settings.
