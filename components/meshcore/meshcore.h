@@ -91,6 +91,8 @@ class EsphomeMesh : public mesh::Mesh {
 class MeshCoreTextSensor : public Component {
  public:
   void set_last_message(text_sensor::TextSensor *s) { this->last_message_ = s; }
+  void set_neighbor_summary(text_sensor::TextSensor *s) { neighbor_summary_ = s; }
+  void publish_neighbor_summary(const std::string &v) { if (neighbor_summary_) neighbor_summary_->publish_state(v); }
   void publish_last_message(const std::string &payload) {
     if (this->last_message_ != nullptr) {
       this->last_message_->publish_state(payload);
@@ -99,6 +101,7 @@ class MeshCoreTextSensor : public Component {
 
  protected:
   text_sensor::TextSensor *last_message_{nullptr};
+  text_sensor::TextSensor *neighbor_summary_{nullptr};
 };
 
 /// Bundle of optional numeric sensors exposed by the meshcore hub.
@@ -165,6 +168,10 @@ class MeshCoreComponent : public Component {
   void set_node_name(const std::string &name) { this->node_name_ = name; }
   void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
   void set_tcp_channel_edits(bool enabled) { tcp_channel_edits_ = enabled; }
+  void set_tcp_persist_messages(bool enabled) { tcp_persist_messages_ = enabled; }
+  void set_telemetry_temperature(sensor::Sensor *s) { telemetry_temperature_ = s; }
+  void set_telemetry_humidity(sensor::Sensor *s) { telemetry_humidity_ = s; }
+  void set_telemetry_pressure(sensor::Sensor *s) { telemetry_pressure_ = s; }
   void queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path);
   void on_shutdown() override;
   void set_remote_password(const std::string &password) { remote_password_ = password; }
@@ -181,7 +188,7 @@ class MeshCoreComponent : public Component {
   bool allow_forward(const mesh::Packet *packet);
   void set_forwarding_enabled(bool enabled) { forwarding_enabled_ = enabled; }
   bool forwarding_enabled() const { return repeater_ && forwarding_enabled_; }
-  void note_neighbor(const mesh::Identity &id);
+  void note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr);
   void publish_stats_();
   uint32_t forward_allowed() const { return forward_allowed_; }
   uint32_t forward_denied() const { return forward_denied_; }
@@ -295,6 +302,17 @@ class MeshCoreComponent : public Component {
   std::vector<uint8_t> tcp_rx_, tcp_tx_;
   struct TcpChat { uint8_t channel, path; int8_t snr; uint32_t timestamp; std::string text; };
   std::vector<TcpChat> tcp_inbox_;
+  bool tcp_persist_messages_{false}, tcp_messages_dirty_{false};
+  uint32_t tcp_messages_dirty_ms_{0};
+  ESPPreferenceObject tcp_messages_pref_;
+  struct StoredMessage { uint8_t direct, channel, path, type; int8_t snr; uint8_t identity[8]; uint32_t timestamp; char text[161]; };
+  struct StoredMessages { uint32_t version, count; StoredMessage messages[16]; };
+  void tcp_messages_changed_();
+  void tcp_load_messages_();
+  void tcp_save_messages_();
+  void tcp_channel_fingerprint_(const ChannelDetails &ch, uint8_t *dest) const;
+  size_t make_telemetry_(uint8_t *out, size_t cap);
+  sensor::Sensor *telemetry_temperature_{nullptr}, *telemetry_humidity_{nullptr}, *telemetry_pressure_{nullptr};
 
    std::string node_name_{"esphome-mesh"};
    bool repeater_{false};
@@ -305,7 +323,7 @@ class MeshCoreComponent : public Component {
    TransportKey tcp_scope_{};
    uint32_t forward_allowed_{0}, forward_denied_{0};
    bool forwarding_enabled_{true};
-   struct Neighbor { uint8_t key[32]; uint32_t seen; };
+   struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; };
    std::vector<Neighbor> neighbors_;
    uint32_t last_stats_ms_{0}, last_tx_airtime_{0}, stats_start_ms_{0};
    // How often a repeater re-broadcasts its self-advert. 0 = boot only.
