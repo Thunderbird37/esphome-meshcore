@@ -67,6 +67,55 @@ template<class Base> class DiagnosticRadio : public Base {
   }
 };
 
+#if defined(USE_SX1262)
+// Count observed assertions; never acknowledge IRQs on the monitor's behalf.
+class MonitorSX1262 : public DiagnosticRadio<CustomSX1262> {
+ public:
+  using DiagnosticRadio<CustomSX1262>::DiagnosticRadio;
+  uint32_t irq_counts[6]{};
+  bool observe_rx{false};
+  uint32_t seen_irq{0};
+  uint32_t getIrqFlags() override {
+    const uint32_t flags = CustomSX1262::getIrqFlags();
+    if (observe_rx) {
+      const uint32_t mask[] = {RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED, RADIOLIB_SX126X_IRQ_SYNC_WORD_VALID,
+          RADIOLIB_SX126X_IRQ_HEADER_VALID, RADIOLIB_SX126X_IRQ_HEADER_ERR,
+          RADIOLIB_SX126X_IRQ_CRC_ERR, RADIOLIB_SX126X_IRQ_RX_DONE};
+      const uint32_t fresh = flags & ~seen_irq;
+      for (size_t i = 0; i < 6; ++i) if (fresh & mask[i]) ++irq_counts[i];
+      seen_irq = flags;
+    }
+    return flags;
+  }
+  int16_t clearIrqStatus(uint16_t flags = RADIOLIB_SX126X_IRQ_ALL) override {
+    const int16_t status = CustomSX1262::clearIrqStatus(flags);
+    if (status == RADIOLIB_ERR_NONE) seen_irq &= ~static_cast<uint32_t>(flags);
+    return status;
+  }
+  int16_t startReceive() override {
+    observe_rx = false;
+    seen_irq = 0;
+    const int16_t status = SX1262::startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF,
+      RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED) |
+      (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID), RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+    diagnostics.record(status, true);
+    observe_rx = status == RADIOLIB_ERR_NONE;
+    return status;
+  }
+};
+class MonitorSX1262Wrapper : public CustomSX1262Wrapper {
+ public:
+  MonitorSX1262Wrapper(MonitorSX1262 &radio, mesh::MainBoard &board)
+      : CustomSX1262Wrapper(radio, board), monitor_(radio) {}
+  bool startSendRaw(const uint8_t *data, int len) override {
+    monitor_.observe_rx = false;
+    return CustomSX1262Wrapper::startSendRaw(data, len);
+  }
+ private:
+  MonitorSX1262 &monitor_;
+};
+#endif
+
 /// MeshCore::Mesh subclass. Surfaces interesting events to the owning
 /// ESPHome component and answers channel-hash lookups from the dispatcher.
 class EsphomeMesh : public mesh::Mesh {
@@ -121,6 +170,8 @@ class MeshCoreTextSensor : public Component {
   void set_last_message(text_sensor::TextSensor *s) { this->last_message_ = s; }
   void set_neighbor_summary(text_sensor::TextSensor *s) { neighbor_summary_ = s; }
   void set_discovery_summary(text_sensor::TextSensor *s) { discovery_summary_ = s; }
+  void set_radio_registers(text_sensor::TextSensor *s) { radio_registers_ = s; }
+  void publish_radio_registers(const std::string &v) { if (radio_registers_) radio_registers_->publish_state(v); }
   void publish_discovery_summary(const std::string &v) { if (discovery_summary_) discovery_summary_->publish_state(v); }
   void publish_neighbor_summary(const std::string &v) { if (neighbor_summary_) neighbor_summary_->publish_state(v); }
   void publish_last_message(const std::string &payload) {
@@ -133,12 +184,29 @@ class MeshCoreTextSensor : public Component {
   text_sensor::TextSensor *last_message_{nullptr};
   text_sensor::TextSensor *neighbor_summary_{nullptr};
   text_sensor::TextSensor *discovery_summary_{nullptr};
+  text_sensor::TextSensor *radio_registers_{nullptr};
 };
 
 /// Bundle of optional numeric sensors exposed by the meshcore hub.
 class MeshCoreSensorBundle : public Component {
  public:
   void set_rssi_sensor(sensor::Sensor *s) { this->rssi_ = s; }
+  void set_radio_irq_preamble_sensor(sensor::Sensor *s) { radio_irq_preamble_ = s; }
+  void publish_radio_irq_preamble(float v) { if (radio_irq_preamble_) radio_irq_preamble_->publish_state(v); }
+  void set_radio_irq_sync_sensor(sensor::Sensor *s) { radio_irq_sync_ = s; }
+  void publish_radio_irq_sync(float v) { if (radio_irq_sync_) radio_irq_sync_->publish_state(v); }
+  void set_radio_irq_header_valid_sensor(sensor::Sensor *s) { radio_irq_header_valid_ = s; }
+  void publish_radio_irq_header_valid(float v) { if (radio_irq_header_valid_) radio_irq_header_valid_->publish_state(v); }
+  void set_radio_irq_header_error_sensor(sensor::Sensor *s) { radio_irq_header_error_ = s; }
+  void publish_radio_irq_header_error(float v) { if (radio_irq_header_error_) radio_irq_header_error_->publish_state(v); }
+  void set_radio_irq_crc_error_sensor(sensor::Sensor *s) { radio_irq_crc_error_ = s; }
+  void publish_radio_irq_crc_error(float v) { if (radio_irq_crc_error_) radio_irq_crc_error_->publish_state(v); }
+  void set_radio_irq_rx_done_sensor(sensor::Sensor *s) { radio_irq_rx_done_ = s; }
+  void publish_radio_irq_rx_done(float v) { if (radio_irq_rx_done_) radio_irq_rx_done_->publish_state(v); }
+  void set_radio_current_rssi_sensor(sensor::Sensor *s) { radio_current_rssi_ = s; }
+  void publish_radio_current_rssi(float v) { if (radio_current_rssi_) radio_current_rssi_->publish_state(v); }
+  void set_radio_peak_rssi_sensor(sensor::Sensor *s) { radio_peak_rssi_ = s; }
+  void publish_radio_peak_rssi(float v) { if (radio_peak_rssi_) radio_peak_rssi_->publish_state(v); }
   void set_discovery_results_sensor(sensor::Sensor *s) { discovery_results_ = s; }
   void publish_discovery_results(float v) { if (discovery_results_) discovery_results_->publish_state(v); }
   void set_rx_adverts_sensor(sensor::Sensor *s) { rx_adverts_ = s; }
@@ -202,6 +270,14 @@ class MeshCoreSensorBundle : public Component {
 
  protected:
   sensor::Sensor *rssi_{nullptr};
+  sensor::Sensor *radio_irq_preamble_{nullptr};
+  sensor::Sensor *radio_irq_sync_{nullptr};
+  sensor::Sensor *radio_irq_header_valid_{nullptr};
+  sensor::Sensor *radio_irq_header_error_{nullptr};
+  sensor::Sensor *radio_irq_crc_error_{nullptr};
+  sensor::Sensor *radio_irq_rx_done_{nullptr};
+  sensor::Sensor *radio_current_rssi_{nullptr};
+  sensor::Sensor *radio_peak_rssi_{nullptr};
   sensor::Sensor *discovery_results_{nullptr};
   sensor::Sensor *rx_packets_{nullptr};
   sensor::Sensor *rx_adverts_{nullptr};
@@ -319,6 +395,10 @@ class MeshCoreComponent : public Component {
 
  protected:
   void start_mesh_();
+  void poll_radio_monitor_();
+  void publish_radio_registers_();
+  uint32_t monitor_irq_ms_{0}, monitor_rssi_ms_{0}, monitor_publish_ms_{0};
+  float monitor_rssi_{NAN}, monitor_peak_{NAN};
   uint32_t startup_ms_{0};
   bool startup_pending_{false};
   bool load_or_create_identity_();
@@ -454,8 +534,8 @@ class MeshCoreComponent : public Component {
   // Concrete radio type chosen at compile time from the YAML radio:
   // selector. RadioLibWrapper is the common base both wrappers share.
 #if defined(USE_SX1262)
-  using ConcreteRadio = DiagnosticRadio<CustomSX1262>;
-  using ConcreteRadioWrapper = CustomSX1262Wrapper;
+  using ConcreteRadio = MonitorSX1262;
+  using ConcreteRadioWrapper = MonitorSX1262Wrapper;
 #elif defined(USE_SX1276)
   using ConcreteRadio = DiagnosticRadio<CustomSX1276>;
   using ConcreteRadioWrapper = CustomSX1276Wrapper;

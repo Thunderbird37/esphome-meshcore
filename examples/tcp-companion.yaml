@@ -95,6 +95,22 @@ sensor:
       name: Mesh Radio RX Packets
     radio_rx_errors:
       name: Mesh Radio RX Errors
+    radio_irq_preamble:
+      name: Mesh Radio Preamble IRQs
+    radio_irq_sync:
+      name: Mesh Radio Sync IRQs
+    radio_irq_header_valid:
+      name: Mesh Radio Valid Header IRQs
+    radio_irq_header_error:
+      name: Mesh Radio Header Error IRQs
+    radio_irq_crc_error:
+      name: Mesh Radio CRC Error IRQs
+    radio_irq_rx_done:
+      name: Mesh Radio RX Done IRQs
+    radio_current_rssi:
+      name: Mesh Radio Current RSSI
+    radio_peak_rssi:
+      name: Mesh Radio Peak RSSI (10s)
     radio_crc_errors:
       name: Mesh Radio CRC Errors
     radio_header_errors:
@@ -138,6 +154,8 @@ text_sensor:
       name: Mesh Direct Neighbors
     discovery_summary:
       name: Mesh Discovery Summary
+    radio_registers:
+      name: Mesh Radio Registers
 switch:
   - platform: template
     name: Mesh Forwarding

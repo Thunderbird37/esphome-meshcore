@@ -42,6 +42,14 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("tx_flood_adverts_queued"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_rx_packets"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_rx_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_preamble"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_sync"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_header_valid"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_header_error"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_crc_error"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_irq_rx_done"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
+        cv.Optional("radio_current_rssi"): sensor.sensor_schema(unit_of_measurement="dBm", accuracy_decimals=1, state_class=STATE_CLASS_MEASUREMENT),
+        cv.Optional("radio_peak_rssi"): sensor.sensor_schema(unit_of_measurement="dBm", accuracy_decimals=1, state_class=STATE_CLASS_MEASUREMENT),
         cv.Optional("radio_crc_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_header_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
         cv.Optional("radio_spi_errors"): sensor.sensor_schema(accuracy_decimals=0, state_class="total_increasing"),
@@ -142,3 +150,20 @@ async def to_code(config):
 
     if value := config.get("discovery_results"):
         cg.add(var.set_discovery_results_sensor(await sensor.new_sensor(value)))
+
+    if value := config.get("radio_irq_preamble"):
+        cg.add(var.set_radio_irq_preamble_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_irq_sync"):
+        cg.add(var.set_radio_irq_sync_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_irq_header_valid"):
+        cg.add(var.set_radio_irq_header_valid_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_irq_header_error"):
+        cg.add(var.set_radio_irq_header_error_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_irq_crc_error"):
+        cg.add(var.set_radio_irq_crc_error_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_irq_rx_done"):
+        cg.add(var.set_radio_irq_rx_done_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_current_rssi"):
+        cg.add(var.set_radio_current_rssi_sensor(await sensor.new_sensor(value)))
+    if value := config.get("radio_peak_rssi"):
+        cg.add(var.set_radio_peak_rssi_sensor(await sensor.new_sensor(value)))

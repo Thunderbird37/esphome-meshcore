@@ -15,3 +15,5 @@ Earlier TCP onboarding and channel listing were verified on a single device. New
 - Standard zero-hop nearby-node discovery via TCP and HA, rate-limited repeater replies, bounded scan results with local RSSI and both SNR directions, unverified neighbor observations. App and RF acceptance pending.
 
 - Initialize upstream radio error statistics and expose classified RadioLib RX failures, last code and uptime; no changes to RF settings.
+
+- Add passive SX1262 IRQ observations, in-band RSSI sampling and register readback; no retuning or spectrum scan.

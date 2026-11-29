@@ -280,6 +280,7 @@ void MeshCoreComponent::loop() {
   if (!this->ready_) {
     return;
   }
+  this->poll_radio_monitor_();
   this->mesh_->loop();
   this->rtc_clock_.tick();
   this->tcp_loop_();
@@ -1817,6 +1818,63 @@ void MeshCoreComponent::note_neighbor(const mesh::Identity &id, const char *name
     for (size_t i = 1; i < neighbors_.size(); ++i) if (now - neighbors_[i].seen > now - neighbors_[oldest].seen) oldest = i;
     neighbors_[oldest] = n;
   }
+}
+
+void MeshCoreComponent::publish_radio_registers_() {
+#if defined(USE_SX1262)
+  if (!radio_wrapper_->isInRecvMode()) return;
+  uint8_t sync[2]{}, gain{0}, iq{0}, frf[4]{};
+  const int16_t a = radio_->readRegister(RADIOLIB_SX126X_REG_LORA_SYNC_WORD_MSB, sync, 2);
+  const int16_t b = radio_->readRegister(RADIOLIB_SX126X_REG_RX_GAIN, &gain, 1);
+  const int16_t d = radio_->readRegister(RADIOLIB_SX126X_REG_IQ_CONFIG, &iq, 1);
+  const int16_t e = radio_->readRegister(RADIOLIB_SX126X_REG_RF_FREQUENCY_0, frf, 4);
+  char buf[210];
+  if (a || b || d || e) {
+    snprintf(buf, sizeof(buf), "Register read error: sync=%d gain=%d IQ=%d FRF=%d", a,b,d,e);
+  } else {
+    snprintf(buf, sizeof(buf), "Sync=%02X%02X RXgain=%02X IQreg=%02X FRFraw=%02X%02X%02X%02X | Config %.3f MHz BW%.1f SF%d CR4/%d",
+      sync[0],sync[1],gain,iq,frf[0],frf[1],frf[2],frf[3], (double)LORA_FREQ,(double)LORA_BW,(int)LORA_SF,(int)LORA_CR);
+  }
+  if (last_message_sensor_) last_message_sensor_->publish_radio_registers(buf);
+  ESP_LOGD(TAG, "%s", buf);
+#endif
+}
+
+void MeshCoreComponent::poll_radio_monitor_() {
+#if defined(USE_SX1262)
+  const uint32_t now = millis();
+  // SPI access remains on the dispatcher loop, never in the ISR.
+  if (radio_wrapper_->isInRecvMode()) {
+    if (now - monitor_irq_ms_ >= 20U) {
+      monitor_irq_ms_ = now;
+      radio_->getIrqFlags();
+    }
+    if (now - monitor_rssi_ms_ >= 100U) {
+      monitor_rssi_ms_ = now;
+      const float sample = radio_->getRSSI(false);
+      if (std::isfinite(sample) && sample < 0 && sample >= -160) {
+        monitor_rssi_ = sample;
+        if (std::isnan(monitor_peak_) || sample > monitor_peak_) monitor_peak_ = sample;
+      }
+    }
+  }
+  if (now - monitor_publish_ms_ >= 10000U) {
+    monitor_publish_ms_ = now;
+    if (sensors_) {
+      sensors_->publish_radio_irq_preamble(radio_->irq_counts[0]);
+      sensors_->publish_radio_irq_sync(radio_->irq_counts[1]);
+      sensors_->publish_radio_irq_header_valid(radio_->irq_counts[2]);
+      sensors_->publish_radio_irq_header_error(radio_->irq_counts[3]);
+      sensors_->publish_radio_irq_crc_error(radio_->irq_counts[4]);
+      sensors_->publish_radio_irq_rx_done(radio_->irq_counts[5]);
+      sensors_->publish_radio_current_rssi(monitor_rssi_);
+      sensors_->publish_radio_peak_rssi(monitor_peak_);
+    }
+    monitor_peak_ = NAN;
+    monitor_rssi_ = NAN;
+    publish_radio_registers_();
+  }
+#endif
 }
 
 void MeshCoreComponent::publish_stats_() {
