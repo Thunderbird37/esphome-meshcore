@@ -344,7 +344,7 @@ bool MeshCoreComponent::send_text_message(const std::string &text) {
 
 static bool valid_chat_text(const std::string &text);
 
-bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp) {
+bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp, const TransportKey *override_scope) {
   if (!this->ready_) {
     ESP_LOGW(TAG, "send_text_message dropped: mesh not ready");
     return false;
@@ -386,9 +386,20 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
     ESP_LOGW(TAG, "send_text_message: packet allocation failed");
     return false;
   }
-  this->mesh_->sendFlood(pkt);
-  // Dispatcher owns the queued packet and releases it after transmission.
-  ESP_LOGD(TAG, "send_text_message flooded on '%s': %s", channel->name, text.c_str());
+  // A YAML channel scope is authoritative; an allowed TCP override is
+  // used only for channels without a fixed scope.
+  const TransportKey *scope = override_scope;
+  for (const auto &entry : channel_scopes_) {
+    if (entry.name == channel_name) { scope = &entry.key; break; }
+  }
+  if (scope && !scope->isNull()) {
+    uint16_t codes[2]{scope->calcTransportCode(pkt), 0};
+    this->mesh_->sendFlood(pkt, codes);
+  } else {
+    this->mesh_->sendFlood(pkt);
+  }
+  ESP_LOGD(TAG, "send_text_message flooded on '%s' (%s)", channel->name,
+           scope && !scope->isNull() ? "scoped" : "unscoped");
   return true;
 }
 
@@ -423,6 +434,7 @@ void MeshCoreComponent::tcp_close_client_() {
   tcp_client_ = -1;
   tcp_started_ = false;
   tcp_app_version_ = 3;
+  memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key));
   tcp_rx_.clear();
   tcp_tx_.clear();
 }
@@ -746,7 +758,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       uint32_t now = millis();
       if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
       std::string msg(reinterpret_cast<const char *>(data + 7), len - 7);
-      if (send_text_message(ch->name, msg, ts)) { tcp_last_send_ = now; ok(); }
+      if (send_text_message(ch->name, msg, ts, &tcp_scope_)) { tcp_last_send_ = now; ok(); }
       else err(6);
       break;
     }
@@ -778,6 +790,21 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       out[0] = 23; put32(5, 19000); tcp_frame_(out, 9); break;
     case 59:
       out[0] = 25; tcp_frame_(out, 3); break;
+    case 54: { // Temporary application scope, constrained to configured regions.
+      if (len == 2 && (data[1] == 0 || data[1] == 1)) {
+        memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); ok(); break;
+      }
+      if (len != 18 || data[1] != 0) { err(6); break; }
+      bool matched = false;
+      for (const auto &key : region_keys_) {
+        if (memcmp(key.key, data + 2, 16) == 0) {
+          tcp_scope_ = key; matched = true; break;
+        }
+      }
+      if (matched) ok();
+      else { memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key)); err(6); }
+      break;
+    }
     case 64:
       out[0] = 28; tcp_frame_(out, 1); break;
     case 23: case 24:
@@ -1066,6 +1093,15 @@ void EsphomeMesh::onTraceRecv(mesh::Packet *packet, uint32_t tag, uint32_t auth_
     ESP_LOGD(TAG, "  trace hop %u: snr=%.2f dB", (unsigned) i,
              ((int8_t) path_snrs[i]) / 4.0f);
   }
+}
+
+void MeshCoreComponent::set_channel_scope(const std::string &channel, const std::string &scope) {
+  const std::string canonical = scope[0] == '#' ? scope : "#" + scope;
+  TransportKey key{};
+  SHA256 sha;
+  sha.update(canonical.data(), canonical.size());
+  sha.finalize(key.key, sizeof(key.key));
+  channel_scopes_.push_back({channel, key});
 }
 
 void MeshCoreComponent::add_region(const std::string &name) {
