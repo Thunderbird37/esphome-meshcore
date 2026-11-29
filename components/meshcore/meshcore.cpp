@@ -47,6 +47,29 @@ static constexpr uint32_t MESH_TIME_FLOOR = 1704067200U;
 // constantly re-writing NVS as adverts arrive.
 static constexpr uint32_t MIN_MESH_TIME_BUMP_SEC = 60;
 
+void RadioRxDiagnostics::record(int16_t error, bool starting) {
+  if (error == RADIOLIB_ERR_NONE) return;
+  const uint32_t now = millis();
+  if (starting) ++start;
+  if (error == RADIOLIB_ERR_CRC_MISMATCH) ++crc;
+  else if (error == RADIOLIB_ERR_LORA_HEADER_DAMAGED) ++header;
+  else if (error == RADIOLIB_ERR_SPI_CMD_INVALID || error == RADIOLIB_ERR_SPI_CMD_FAILED ||
+           error == RADIOLIB_ERR_SPI_CMD_TIMEOUT) ++spi;
+  else ++other;
+  has_error = true;
+  last_error = error;
+  last_error_ms = now;
+  // Preserve every count, limit logging overhead during persistent errors.
+  if (!logged || now - last_log_ms >= 5000U) {
+    ESP_LOGW(TAG, "Radio %s error=%d at uptime=%u ms (suppressed=%u)",
+             starting ? "startReceive" : "readData", static_cast<int>(error),
+             static_cast<unsigned>(now), static_cast<unsigned>(suppressed));
+    logged = true;
+    last_log_ms = now;
+    suppressed = 0;
+  } else ++suppressed;
+}
+
 // ---- MeshCoreComponent ----
 
 void MeshCoreComponent::setup() {
@@ -158,6 +181,9 @@ void MeshCoreComponent::start_mesh_() {
 
   this->radio_wrapper_ = std::unique_ptr<ConcreteRadioWrapper>(
       new ConcreteRadioWrapper(*this->radio_, this->board_));
+  // Upstream v1.17.1 leaves n_recv_errors uninitialized.
+  this->radio_wrapper_->resetStats();
+  this->radio_->diagnostics = RadioRxDiagnostics{};
   esphome_meshcore_compat::radio_driver.wrapper = this->radio_wrapper_.get();
 
   this->packet_mgr_ = std::unique_ptr<StaticPoolPacketManager>(
@@ -1823,6 +1849,14 @@ void MeshCoreComponent::publish_stats_() {
   sensors_->publish_tx_flood_adverts_queued(tx_flood_adverts_queued_);
   sensors_->publish_radio_rx_packets(radio_wrapper_->getPacketsRecv());
   sensors_->publish_radio_rx_errors(radio_wrapper_->getPacketsRecvErrors());
+  const auto &diag = radio_->diagnostics;
+  sensors_->publish_radio_crc_errors(diag.crc);
+  sensors_->publish_radio_header_errors(diag.header);
+  sensors_->publish_radio_spi_errors(diag.spi);
+  sensors_->publish_radio_other_errors(diag.other);
+  sensors_->publish_radio_rx_start_errors(diag.start);
+  sensors_->publish_radio_last_error(diag.last_error);
+  sensors_->publish_radio_last_error_uptime(diag.has_error ? diag.last_error_ms / 1000.0f : NAN);
   sensors_->publish_rx_packets(mesh_->getNumRecvFlood() + mesh_->getNumRecvDirect());
   sensors_->publish_tx_packets(mesh_->getNumSentFlood() + mesh_->getNumSentDirect());
   sensors_->publish_forward_allowed(forward_allowed_);
