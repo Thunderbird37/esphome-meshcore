@@ -650,7 +650,7 @@ void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, co
     memcpy(reply + 4, &stats, sizeof(stats));
     reply_len = 4 + sizeof(stats);
   } else if (data[4] == 7) {
-    int n = snprintf(reinterpret_cast<char *>(reply + 4), sizeof(reply) - 4, "ESPHome MeshCore\\n%.64s\\n", owner_->node_name().c_str());
+    int n = snprintf(reinterpret_cast<char *>(reply + 4), sizeof(reply) - 4, "ESPHome MeshCore\n%.64s\n", owner_->node_name().c_str());
     if (n > 0) reply_len = 4 + std::min(static_cast<size_t>(n), sizeof(reply) - 5);
   }
   if (reply_len) reply_remote_(packet, remote_peer_, secret, reply, reply_len);
