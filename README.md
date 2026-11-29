@@ -203,6 +203,8 @@ sensor:
       name: Mesh TX Duty Cycle
     noise_floor:
       name: Mesh Noise Floor
+    discovery_results:
+      name: Mesh Discovery Replies
     neighbors:
       name: Mesh Neighbor Repeaters
 
@@ -213,6 +215,8 @@ text_sensor:
       name: Mesh Last Channel Message
     neighbor_summary:
       name: Mesh Direct Neighbors
+    discovery_summary:
+      name: Mesh Discovery Summary
 
 switch:
   - platform: template
@@ -225,6 +229,11 @@ switch:
       - lambda: id(mesh_hub).set_forwarding_enabled(false);
 
 button:
+  - platform: template
+    name: Discover Nearby Repeaters
+    icon: mdi:radar
+    on_press:
+      - lambda: id(mesh_hub).discover_repeaters();
   - platform: template
     name: Mesh Advert
     on_press:
@@ -269,3 +278,7 @@ This modified fork is based on [blackax1/esphome-meshcore](https://github.com/bl
 ### Advert scheduling and receive diagnostics
 
 Repeaters send a local zero-hop advert on boot, not a multi-hop flood. The independent periodic schedules start at radio readiness and restart after reboot; manual adverts reset the corresponding timer. The legacy `advert_interval` remains an explicit flood interval override, so migrate old 30min settings to the new keys. Periodic intervals are limited to 30 days; neighbor timeout is 60 seconds to 30 days. Neighbors are observed in RAM, limited to 32 directly heard repeaters, and cleared on restart. The summary shows elapsed time since last heard, not wall-clock timestamps. The new RX advert/channel/direct counters count accepted callbacks (direct counts plain messages), radio RX counters come from RadioLib's wrapper, and self-advert TX counters count queued packets, not successful over-air delivery. All counters reset on restart. Use short intervals only in isolated RF tests, not on the public mesh.
+
+### Active nearby-node discovery
+
+The optional HA button above sends a standard MeshCore v1.17.1 zero-hop repeater discovery request, not a flood or frequency sweep. Native TCP command 55 accepts standard discovery requests (full/prefix-only key, filter and optional since); matching responses are returned via push 0x8e. App UI support still requires real client verification. One scan per minute, 60-second response window, at most 32 distinct results. An enabled repeater replies to unfiltered local requests at most once per 30 seconds, with random delay. No automatic scans. Results show key prefix, local RSSI, local SNR and remote-reported SNR; remote RSSI is not in the protocol. Full repeater-key responses also appear in the neighbor observation list, marked unverified; prefix-only replies remain in scan results. Discovery replies are unsigned, do not add trusted contacts or authorize remote access. Names require a previously known identity; signed adverts remain the trusted contact source. HA results are reset on next scan or reboot; summaries are capped at 250 bytes, full per-reply details are in logs. Zero replies are not proof that no RF neighbors exist.
