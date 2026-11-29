@@ -149,6 +149,7 @@ class MeshCoreSensorBundle : public Component {
 
 /// Hub component: owns the MeshCore stack on the device.
 class MeshCoreComponent : public Component {
+  friend class EsphomeMesh;
  public:
   void setup() override;
   void loop() override;
@@ -159,6 +160,7 @@ class MeshCoreComponent : public Component {
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
   void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
+  void set_tcp_channel_edits(bool enabled) { tcp_channel_edits_ = enabled; }
   void queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path);
   void on_shutdown() override;
   void set_remote_password(const std::string &password) { remote_password_ = password; }
@@ -240,6 +242,13 @@ class MeshCoreComponent : public Component {
   bool tcp_frame_(const uint8_t *data, size_t len);
   void tcp_command_(const uint8_t *data, size_t len);
   size_t tcp_slot_count_() const;
+  void tcp_load_channels_();
+  void tcp_rebuild_channels_();
+  bool tcp_save_channel_(size_t slot, const std::string &name, const uint8_t *key);
+  size_t tcp_yaml_channels_{0};
+  bool tcp_channel_edits_{true};
+  struct StoredChannel { uint32_t version; char name[32]; uint8_t key[16]; };
+  StoredChannel tcp_dynamic_[16]{};
   const ChannelDetails *tcp_channel_at_(size_t slot) const;
   int tcp_slot_for_(const std::string &name) const;
   std::string tcp_allowed_client_;
