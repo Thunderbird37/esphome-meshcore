@@ -109,6 +109,8 @@ sensor:
       name: Mesh RX Airtime
     noise_floor:
       name: Mesh Noise Floor
+    discovery_results:
+      name: Mesh Discovery Replies
     neighbors:
       name: Mesh Neighbors
     tx_duty_cycle:
@@ -120,6 +122,8 @@ text_sensor:
       name: Mesh Last Message
     neighbor_summary:
       name: Mesh Direct Neighbors
+    discovery_summary:
+      name: Mesh Discovery Summary
 switch:
   - platform: template
     name: Mesh Forwarding
@@ -130,6 +134,11 @@ switch:
     turn_off_action:
       - lambda: id(mesh_hub).set_forwarding_enabled(false);
 button:
+  - platform: template
+    name: Discover Nearby Repeaters
+    icon: mdi:radar
+    on_press:
+      - lambda: id(mesh_hub).discover_repeaters();
   - platform: template
     name: Send Advert
     on_press:
