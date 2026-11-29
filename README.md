@@ -495,3 +495,8 @@ meshcore:
 ````
 
 Limits are 0–63 hops; zero disables the corresponding flood class. Direct routing is unchanged. Public region names can be listed with or without the leading #; unknown scoped floods are not forwarded. An empty list permits no scoped floods. Region keys follow upstream public hashtag derivation; private region keys, scoped outgoing messages and remote administration are not implemented. Private chat channels remain separate from transport regions. Debug logs record forwarding decisions, not confirmed RF transmission. Firmware compilation and on-air forwarding require validation.
+
+
+### Repeater monitoring
+
+Optional `sensor: - platform: meshcore` fields: `rx_packets`, `tx_packets`, `forward_allowed`, `forward_denied`, `tx_airtime`, `rx_airtime`, `noise_floor`, `neighbors`, `tx_duty_cycle`. Counters and airtime (seconds) since radio start; duty cycle percent over the previous approximately 60 seconds; neighbors counts up to 32 directly heard repeater identities seen in the last two hours. Forward counters are policy decisions, not completed retransmissions. Moderate flood loop checking mirrors upstream. The dispatcher airtime budget factor is 19 (nominal 5% token refill; not a regulatory compliance guarantee). Use a template switch with `id(mesh_hub).forwarding_enabled()` and `id(mesh_hub).set_forwarding_enabled(bool)` to suspend transit; local radio and adverts remain active, state resets at boot. Remote MeshCore administration is not implemented. New code requires device build and RF verification.
