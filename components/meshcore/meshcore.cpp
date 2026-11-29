@@ -216,6 +216,7 @@ void MeshCoreComponent::start_mesh_() {
 
   this->mesh_->begin();
   this->ready_ = true;
+  this->stats_start_ms_ = this->last_stats_ms_ = millis();
 
   // Repeaters announce themselves at boot so other nodes can discover
   // them and route through. Companion nodes stay quiet by default —
@@ -251,6 +252,7 @@ void MeshCoreComponent::loop() {
   this->rtc_clock_.tick();
 
   const uint32_t now = millis();
+  if (now - last_stats_ms_ >= 60000U) publish_stats_();
   if (now - this->last_battery_pub_ms_ > 60000U) {
     this->last_battery_pub_ms_ = now;
     this->on_battery_sample_();
@@ -301,13 +303,6 @@ void MeshCoreComponent::dump_config() {
       ESP_LOGCONFIG(TAG, "  Advert interval: %u s", (unsigned) this->advert_interval_sec_);
     } else {
       ESP_LOGCONFIG(TAG, "  Advert interval: boot only (advert_interval=0)");
-    }
-  }
-  if (this->repeater_) {
-    if (this->advert_interval_sec_ == 0) {
-      ESP_LOGCONFIG(TAG, "  Advert interval: boot only");
-    } else {
-      ESP_LOGCONFIG(TAG, "  Advert interval: %u s", (unsigned) this->advert_interval_sec_);
     }
   }
   ESP_LOGCONFIG(TAG, "  Identity source: %s",
@@ -510,6 +505,7 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
            name, parser.getType(),
            parser.hasLatLon() ? " (has GPS)" : "");
   this->owner_->bump_rtc_from_mesh(timestamp);
+  if (parser.isValid() && parser.getType() == ADV_TYPE_REPEATER && packet->getPathHashCount() == 0 && !(packet->hasTransportCodes() && packet->transport_codes[0] == 0 && packet->transport_codes[1] == 0)) this->owner_->note_neighbor(id);
 }
 
 void EsphomeMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret,
@@ -565,11 +561,58 @@ void MeshCoreComponent::add_region(const std::string &name) {
   region_keys_.push_back(key);
 }
 
+void MeshCoreComponent::note_neighbor(const mesh::Identity &id) {
+  const uint32_t now = millis();
+  for (auto &n : neighbors_) {
+    if (memcmp(n.key, id.pub_key, sizeof(n.key)) == 0) { n.seen = now; return; }
+  }
+  Neighbor n{};
+  memcpy(n.key, id.pub_key, sizeof(n.key));
+  n.seen = now;
+  if (neighbors_.size() < 32) neighbors_.push_back(n);
+  else {
+    size_t oldest = 0;
+    for (size_t i = 1; i < neighbors_.size(); ++i) if (now - neighbors_[i].seen > now - neighbors_[oldest].seen) oldest = i;
+    neighbors_[oldest] = n;
+  }
+}
+
+void MeshCoreComponent::publish_stats_() {
+  const uint32_t now = millis();
+  const uint32_t elapsed = now - last_stats_ms_;
+  const uint32_t tx = mesh_->getTotalAirTime();
+  const uint32_t delta = tx - last_tx_airtime_;
+  last_tx_airtime_ = tx;
+  last_stats_ms_ = now;
+  if (!sensors_) return;
+  size_t active = 0;
+  for (const auto &n : neighbors_) if (now - n.seen < 7200000U) ++active;
+  sensors_->publish_rx_packets(mesh_->getNumRecvFlood() + mesh_->getNumRecvDirect());
+  sensors_->publish_tx_packets(mesh_->getNumSentFlood() + mesh_->getNumSentDirect());
+  sensors_->publish_forward_allowed(forward_allowed_);
+  sensors_->publish_forward_denied(forward_denied_);
+  sensors_->publish_tx_airtime(tx / 1000.0f);
+  sensors_->publish_rx_airtime(mesh_->getReceiveAirTime() / 1000.0f);
+  sensors_->publish_noise_floor(radio_wrapper_->getNoiseFloor());
+  sensors_->publish_neighbors(active);
+  sensors_->publish_tx_duty_cycle(elapsed ? 100.0f * delta / elapsed : 0.0f);
+}
+
 bool MeshCoreComponent::allow_forward(const mesh::Packet *packet) {
   if (!repeater_) return false;
-  bool allowed = true;
-  if (packet->isRouteFlood()) {
+  bool allowed = forwarding_enabled_;
+  if (allowed && packet->isRouteFlood()) {
     allowed = !mesh::isFloodHopLimitExceeded(packet, flood_max_, flood_max_unscoped_, flood_max_advert_);
+    if (allowed) {
+      const uint8_t size = packet->getPathHashSize();
+      const uint8_t count = packet->getPathHashCount();
+      uint8_t matches = 0;
+      if (size < 1 || size > 3) allowed = false;
+      else {
+        for (uint8_t i = 0; i < count; ++i) if (mesh_->self_id.isHashMatch(packet->path + i * size, size)) ++matches;
+        if (matches >= (size == 1 ? 2 : 1)) allowed = false;
+      }
+    }
     if (allowed && packet->hasTransportCodes()) {
       allowed = false;
       for (const auto &key : region_keys_) {
