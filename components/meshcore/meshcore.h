@@ -170,6 +170,9 @@ class MeshCoreComponent : public Component {
   }
 
  protected:
+  void start_mesh_();
+  uint32_t startup_ms_{0};
+  bool startup_pending_{false};
   bool load_or_create_identity_();
   void on_battery_sample_();
   void send_self_advert_();
