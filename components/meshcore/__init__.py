@@ -13,6 +13,7 @@ from pathlib import Path
 
 import re
 import ipaddress
+import hashlib
 import base64
 
 import esphome.codegen as cg
@@ -225,7 +226,27 @@ ROLES = {
 }
 
 
-CHANNEL_SCHEMA = cv.Schema(
+def _validate_channel(config):
+    name = config["name"]
+    if CONF_KEY not in config:
+        if name == "Public":
+            config[CONF_KEY] = "izOH6cXN6mrJ5e26oRXNcg=="
+        elif name.startswith("#") and len(name) > 1:
+            config[CONF_KEY] = base64.b64encode(hashlib.sha256(name.encode("utf-8")).digest()[:16]).decode("ascii")
+        else:
+            raise cv.Invalid("Private channels require an explicit key")
+    return config
+
+
+def _validate_channel_scopes(config):
+    regions = {r.lstrip("#") for r in config[CONF_REGIONS]}
+    for ch in config[CONF_CHANNELS]:
+        if "scope" in ch and ch["scope"].lstrip("#") not in regions:
+            raise cv.Invalid("Channel scope must be listed under regions")
+    return config
+
+
+CHANNEL_SCHEMA = cv.All(cv.Schema(
     {
         cv.Required("name"): cv.string_strict,
         # Channel PSK. Accept either base64 (matching upstream MeshCore
@@ -233,9 +254,10 @@ CHANNEL_SCHEMA = cv.Schema(
         # `openssl rand -hex 16`). Either form must decode to 16 or 32
         # bytes. Hex inputs are normalised to base64 here so the C++
         # side can stay base64-only.
-        cv.Required(CONF_KEY): _validate_channel_key,
+        cv.Optional(CONF_KEY): _validate_channel_key,
+        cv.Optional("scope"): _validate_region,
     }
-)
+), _validate_channel)
 
 # Nested owner.info schema.
 OWNER_INFO_SCHEMA = cv.Schema(
@@ -396,6 +418,7 @@ CONFIG_SCHEMA = cv.All(
     _validate_framework,
     _validate_radio_pins,
     _validate_tcp,
+    _validate_channel_scopes,
 )
 
 
@@ -419,6 +442,8 @@ async def to_code(config):
 
     for channel in config[CONF_CHANNELS]:
         cg.add(var.add_channel(channel["name"], channel[CONF_KEY]))
+        if "scope" in channel:
+            cg.add(var.set_channel_scope(channel["name"], channel["scope"]))
 
     if CONF_GPS_LATITUDE in config and CONF_GPS_LONGITUDE in config:
         cg.add(var.set_gps_location(config[CONF_GPS_LATITUDE], config[CONF_GPS_LONGITUDE]))
