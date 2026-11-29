@@ -48,6 +48,15 @@ MeshCoreMessageTrigger = meshcore_ns.class_("MeshCoreMessageTrigger", automation
 
 CONF_RADIO = "radio"
 CONF_ROLE = "role"
+CONF_REMOTE_PASSWORD = "remote_password"
+
+
+def _validate_remote_password(value):
+    value = cv.string_strict(value)
+    if not 12 <= len(value) <= 31 or any(not 33 <= ord(c) <= 126 for c in value):
+        raise cv.Invalid("Remote password must be 12–31 printable ASCII characters without spaces")
+    return value
+
 CONF_FLOOD_MAX = "flood_max"
 CONF_FLOOD_MAX_UNSCOPED = "flood_max_unscoped"
 CONF_FLOOD_MAX_ADVERT = "flood_max_advert"
@@ -318,6 +327,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
+            cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_ADVERT, default=5): cv.int_range(min=0, max=63),
@@ -355,6 +365,8 @@ async def to_code(config):
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
+    if CONF_REMOTE_PASSWORD in config:
+        cg.add(var.set_remote_password(config[CONF_REMOTE_PASSWORD]))
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
     for region in config[CONF_REGIONS]:
         cg.add(var.add_region(region))
