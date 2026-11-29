@@ -33,6 +33,7 @@ static constexpr int PACKET_POOL_SIZE = 96;
 // (10 * CIPHER_BLOCK_SIZE = 160). Defined locally so we don't have to
 // pull in all of BaseChatMesh.h just for one constant.
 static constexpr size_t MESHCORE_MAX_TEXT_LEN = 10 * CIPHER_BLOCK_SIZE;
+static bool valid_chat_text(const std::string &text);
 
 // "Real world" floor for accepting mesh-learned timestamps: 2024-01-01
 // 00:00:00 UTC. Stops a misbehaving / freshly-booted peer from
@@ -218,6 +219,8 @@ void MeshCoreComponent::start_mesh_() {
   }
   this->pending_channels_.clear();
   this->pending_channels_.shrink_to_fit();
+  tcp_yaml_channels_ = channels_.size();
+  if (!tcp_allowed_client_.empty()) tcp_load_channels_();
 
   if (remote_enabled()) {
     remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + node_name_));
@@ -342,8 +345,6 @@ bool MeshCoreComponent::send_text_message(const std::string &text) {
   return this->send_text_message(this->channels_.front().name, text);
 }
 
-static bool valid_chat_text(const std::string &text);
-
 bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp, const TransportKey *override_scope) {
   if (!this->ready_) {
     ESP_LOGW(TAG, "send_text_message dropped: mesh not ready");
@@ -459,22 +460,77 @@ bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
 
 // The companion app reserves slot zero for Public. Keep the actual YAML
 // vector order unchanged, including the default channel used by HA actions.
-size_t MeshCoreComponent::tcp_slot_count_() const {
-  bool has_public = false;
-  for (const auto &ch : channels_) if (strcmp(ch.name, "Public") == 0) has_public = true;
-  return std::max<size_t>(8, channels_.size() + (has_public ? 0 : 1));
-}
+size_t MeshCoreComponent::tcp_slot_count_() const { return 16; }
 
 const ChannelDetails *MeshCoreComponent::tcp_channel_at_(size_t slot) const {
+  if (slot >= 16) return nullptr;
   size_t private_slot = 1;
-  for (const auto &ch : channels_) {
+  for (size_t i = 0; i < tcp_yaml_channels_; ++i) {
+    const auto &ch = channels_[i];
     if (strcmp(ch.name, "Public") == 0) {
       if (slot == 0) return &ch;
-    } else if (slot == private_slot++) {
-      return &ch;
-    }
+    } else if (slot == private_slot++) return &ch;
+  }
+  if (tcp_dynamic_[slot].name[0]) {
+    for (size_t i = tcp_yaml_channels_; i < channels_.size(); ++i)
+      if (strcmp(channels_[i].name, tcp_dynamic_[slot].name) == 0) return &channels_[i];
   }
   return nullptr;
+}
+
+void MeshCoreComponent::tcp_load_channels_() {
+  if (!tcp_channel_edits_) return;
+  for (size_t slot = 0; slot < 16; ++slot) {
+    if (tcp_channel_at_(slot)) continue;
+    auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + node_name_ + "." + std::to_string(slot)));
+    StoredChannel rec{};
+    if (!pref.load(&rec) || rec.version != 1 || !memchr(rec.name, 0, sizeof(rec.name)) || !rec.name[0]) continue;
+    if (!valid_chat_text(rec.name)) continue;
+    if ((slot == 0) != (strcmp(rec.name, "Public") == 0)) continue;
+    const uint8_t public_key[16]{0x8b,0x33,0x87,0xe9,0xc5,0xcd,0xea,0x6a,0xc9,0xe5,0xed,0xba,0xa1,0x15,0xcd,0x72};
+    if (slot == 0 && memcmp(rec.key, public_key, 16) != 0) continue;
+    bool duplicate = false;
+    for (const auto &ch : channels_) if (strcmp(ch.name, rec.name) == 0 || memcmp(ch.channel.secret, rec.key, 16) == 0) duplicate = true;
+    if (duplicate) continue;
+    tcp_dynamic_[slot] = rec;
+    tcp_rebuild_channels_();
+  }
+}
+
+void MeshCoreComponent::tcp_rebuild_channels_() {
+  channels_.resize(tcp_yaml_channels_);
+  for (size_t slot = 0; slot < 16; ++slot) {
+    auto &rec = tcp_dynamic_[slot];
+    if (!rec.name[0] || tcp_channel_at_(slot)) continue;
+    ChannelDetails ch{};
+    memcpy(ch.name, rec.name, sizeof(ch.name));
+    memcpy(ch.channel.secret, rec.key, 16);
+    mesh::Utils::sha256(ch.channel.hash, sizeof(ch.channel.hash), ch.channel.secret, 16);
+    channels_.push_back(ch);
+  }
+}
+
+bool MeshCoreComponent::tcp_save_channel_(size_t slot, const std::string &name, const uint8_t *key) {
+  if (!tcp_channel_edits_ || slot >= 16 || name.size() > 31) return false;
+  const auto *existing = tcp_channel_at_(slot);
+  for (size_t i = 0; i < tcp_yaml_channels_; ++i) if (existing == &channels_[i]) return false;
+  if ((slot == 0 && !name.empty() && name != "Public") || (slot != 0 && name == "Public")) return false;
+  for (const auto &ch : channels_) {
+    if (&ch == existing || name.empty()) continue;
+    if (name == ch.name || memcmp(key, ch.channel.secret, 16) == 0) return false;
+  }
+  StoredChannel rec{};
+  rec.version = 1;
+  memcpy(rec.name, name.data(), name.size());
+  if (!name.empty()) memcpy(rec.key, key, 16);
+  auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + node_name_ + "." + std::to_string(slot)));
+  if (!pref.save(&rec) || !global_preferences->sync()) return false;
+  tcp_dynamic_[slot] = rec;
+  tcp_rebuild_channels_();
+  // Never associate queued chat from an old key with a newly assigned slot.
+  tcp_inbox_.erase(std::remove_if(tcp_inbox_.begin(), tcp_inbox_.end(),
+      [slot](const TcpChat &msg) { return msg.channel == slot; }), tcp_inbox_.end());
+  return true;
 }
 
 int MeshCoreComponent::tcp_slot_for_(const std::string &name) const {
@@ -724,11 +780,14 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
         ESP_LOGI(TAG, "TCP companion confirmed YAML channel slot %u", (unsigned) data[1]);
         ok(); break;
       }
-      if (!ch && data[1] == 0 && public_request)
-        ESP_LOGW(TAG, "TCP onboarding requests Public; explicitly configure Public in YAML to enable it");
-      else
-        ESP_LOGW(TAG, "TCP channel change differs from YAML; no channel changed");
-      err(6);
+      if (!name.empty() && ((data[1] == 0 && !public_request) || (zero_key && !public_request))) { err(6); break; }
+      if (tcp_save_channel_(data[1], name, public_request ? public_key : key)) {
+        ESP_LOGI(TAG, "TCP companion updated app-owned channel slot %u", (unsigned) data[1]);
+        ok();
+      } else {
+        ESP_LOGW(TAG, "TCP channel change rejected (YAML-owned, disabled, duplicate or storage error)");
+        err(6);
+      }
       break;
     }
     case 39: { // Local telemetry request, upstream CayenneLPP response.
