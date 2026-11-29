@@ -107,6 +107,30 @@ def _validate_region(value):
     return value
 
 CONF_ADVERT_INTERVAL = "advert_interval"
+CONF_ZERO_HOP_ADVERT_INTERVAL = "zero_hop_advert_interval"
+CONF_FLOOD_ADVERT_INTERVAL = "flood_advert_interval"
+CONF_NEIGHBOR_TIMEOUT = "neighbor_timeout"
+
+
+def _bounded_advert_period(value):
+    period = cv.positive_time_period_seconds(value)
+    if period.total_seconds > 30 * 86400:
+        raise cv.Invalid("Interval must be at most 30 days (millis rollover safety)")
+    return period
+
+
+def _neighbor_timeout(value):
+    period = _bounded_advert_period(value)
+    if period.total_seconds < 60:
+        raise cv.Invalid("Neighbor timeout must be at least 60 seconds")
+    return period
+
+
+def _validate_advert_intervals(config):
+    if CONF_ADVERT_INTERVAL in config and CONF_FLOOD_ADVERT_INTERVAL in config:
+        raise cv.Invalid("Use flood_advert_interval instead of advert_interval, not both")
+    return config
+
 CONF_ON_MESSAGE = "on_message"
 CONF_SCLK_PIN = "sclk_pin"
 CONF_DIO0_PIN = "dio0_pin"
@@ -401,11 +425,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_ADVERT, default=5): cv.int_range(min=0, max=63),
             cv.Optional(CONF_REGIONS, default=[]): cv.ensure_list(_validate_region),
-            # How often a repeater re-broadcasts its self-advert. 0 =
-            # advert only at boot. Companion role ignores this.
-            cv.Optional(
-                CONF_ADVERT_INTERVAL, default="0s"
-            ): cv.positive_time_period_seconds,
+            cv.Optional(CONF_ADVERT_INTERVAL): _bounded_advert_period,
+            cv.Optional(CONF_ZERO_HOP_ADVERT_INTERVAL, default="4h"): _bounded_advert_period,
+            cv.Optional(CONF_FLOOD_ADVERT_INTERVAL): _bounded_advert_period,
+            cv.Optional(CONF_NEIGHBOR_TIMEOUT, default="72h"): _neighbor_timeout,
             cv.Optional(CONF_BATTERY_PIN): pins.internal_gpio_input_pin_number,
             cv.Optional(CONF_PRIVATE_KEY): _validate_identity_hex,
             cv.Optional(CONF_CHANNELS, default=[]): cv.ensure_list(CHANNEL_SCHEMA),
@@ -427,6 +450,7 @@ CONFIG_SCHEMA = cv.All(
     _validate_radio_pins,
     _validate_tcp,
     _validate_channel_scopes,
+    _validate_advert_intervals,
 )
 
 
@@ -449,7 +473,10 @@ async def to_code(config):
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
     for region in config[CONF_REGIONS]:
         cg.add(var.add_region(region))
-    cg.add(var.set_advert_interval(config[CONF_ADVERT_INTERVAL].total_seconds))
+    cg.add(var.set_zero_hop_advert_interval(config[CONF_ZERO_HOP_ADVERT_INTERVAL].total_seconds))
+    flood = config.get(CONF_FLOOD_ADVERT_INTERVAL, config.get(CONF_ADVERT_INTERVAL))
+    cg.add(var.set_flood_advert_interval(flood.total_seconds if flood is not None else 172800))
+    cg.add(var.set_neighbor_timeout(config[CONF_NEIGHBOR_TIMEOUT].total_seconds))
 
     if (private_key := config.get(CONF_PRIVATE_KEY)) is not None:
         cg.add(var.set_static_identity(private_key))
