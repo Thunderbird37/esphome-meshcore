@@ -230,15 +230,9 @@ void MeshCoreComponent::start_mesh_() {
   this->ready_ = true;
   this->stats_start_ms_ = this->last_stats_ms_ = millis();
 
-  // Repeaters announce themselves at boot so other nodes can discover
-  // them and route through. Companion nodes stay quiet by default —
-  // they don't relay traffic, so polluting the air with adverts buys
-  // them nothing and just adds congestion.
-  // Note: send_self_advert_() sets last_advert_ms_ on success, so a
-  // failed boot advert will be retried by loop() automatically.
-  if (this->repeater_) {
-    this->send_self_advert_();
-  }
+  // Boot announces locally; OTA/restarts must not flood the regional mesh.
+  last_zero_hop_advert_ms_ = last_flood_advert_ms_ = millis();
+  if (repeater_) send_self_advert_(false);
 
   ESP_LOGCONFIG(TAG, "MeshCore ready, pubkey prefix = %02x%02x%02x%02x",
                 this->mesh_->self_id.pub_key[0], this->mesh_->self_id.pub_key[1],
@@ -273,17 +267,16 @@ void MeshCoreComponent::loop() {
     this->on_battery_sample_();
   }
 
-  // Periodic self-advert in repeater mode so nodes that boot after we
-  // do can discover us without waiting for happenstance traffic.
-  // last_advert_ms_ is only advanced on a *successful* send so that a
-  // transient packet-pool exhaustion (pool full during a traffic burst)
-  // causes a retry rather than silently skipping the whole interval.
-  // advert_retry_after_ms_ adds a short backoff so a failed attempt
-  // doesn't spam the log on every loop() tick.
-  if (this->repeater_ && this->advert_interval_sec_ > 0 &&
-      now - this->last_advert_ms_ > this->advert_interval_sec_ * 1000U &&
-      now >= this->advert_retry_after_ms_) {
-    this->send_self_advert_();
+  // Independent schedules and wrap-safe elapsed timers.
+  if (repeater_) {
+    if ((zero_hop_retry_pending_ && now - zero_hop_retry_ms_ >= 5000U) ||
+        (!zero_hop_retry_pending_ && zero_hop_advert_interval_sec_ &&
+         now - last_zero_hop_advert_ms_ >= zero_hop_advert_interval_sec_ * 1000U))
+      send_self_advert_(false);
+    if ((flood_retry_pending_ && now - flood_retry_ms_ >= 5000U) ||
+        (!flood_retry_pending_ && flood_advert_interval_sec_ &&
+         now - last_flood_advert_ms_ >= flood_advert_interval_sec_ * 1000U))
+      send_self_advert_(true);
   }
 }
 
@@ -315,11 +308,9 @@ void MeshCoreComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  Flood limits: all=%u unscoped=%u advert=%u; regions=%u", flood_max_, flood_max_unscoped_, flood_max_advert_, (unsigned) region_keys_.size());
   }
   if (this->repeater_) {
-    if (this->advert_interval_sec_ > 0) {
-      ESP_LOGCONFIG(TAG, "  Advert interval: %u s", (unsigned) this->advert_interval_sec_);
-    } else {
-      ESP_LOGCONFIG(TAG, "  Advert interval: boot only (advert_interval=0)");
-    }
+    ESP_LOGCONFIG(TAG, "  Zero-hop advert interval: %u s (0 = disabled)", (unsigned) zero_hop_advert_interval_sec_);
+    ESP_LOGCONFIG(TAG, "  Flood advert interval: %u s (0 = disabled)", (unsigned) flood_advert_interval_sec_);
+    ESP_LOGCONFIG(TAG, "  Neighbor timeout: %u s", (unsigned) (neighbor_timeout_ms_ / 1000U));
   }
   ESP_LOGCONFIG(TAG, "  Identity source: %s",
                 this->static_identity_hex_.empty() ? "NVS (auto)" : "YAML private_key");
@@ -861,6 +852,7 @@ void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const ui
   tcp_messages_changed_();
   if (tcp_started_) { uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
   if (flags != TXT_TYPE_PLAIN) return;
+  ++rx_direct_messages_;
   uint8_t ack[6]{};
   mesh::Utils::sha256(ack, 4, data, 5 + n, ct.key, PUB_KEY_SIZE);
   if (5 + n + 1 < len) ack[4] = data[5 + n + 1];
@@ -1285,6 +1277,7 @@ void MeshCoreComponent::on_message_received(const std::string &channel, const st
     ESP_LOGW(TAG, "Dropping invalid UTF-8 or binary chat payload (%u bytes)", (unsigned) payload.size());
     return;
   }
+  ++rx_channel_messages_;
   ESP_LOGD(TAG, "rx [%s]: %u bytes rssi=%.1f snr=%.1f", channel.c_str(), (unsigned) payload.size(), rssi, snr);
   if (this->last_message_sensor_ != nullptr) {
     this->last_message_sensor_->publish_last_message(payload);
@@ -1341,16 +1334,21 @@ bool MeshCoreComponent::send_self_advert_(bool flood) {
 
   mesh::Packet *pkt = this->mesh_->createAdvert(this->mesh_->self_id, buf, len);
   if (pkt == nullptr) {
-    this->advert_retry_after_ms_ = millis() + 5000U;
+    if (flood) { flood_retry_pending_ = true; flood_retry_ms_ = millis(); }
+    else { zero_hop_retry_pending_ = true; zero_hop_retry_ms_ = millis(); }
     ESP_LOGW(TAG, "self-advert: createAdvert failed (pool free=%d), will retry in 5s",
              this->packet_mgr_->getFreeCount());
     return false;
   }
-  if (flood) this->mesh_->sendFlood(pkt); else this->mesh_->sendZeroHop(pkt);
-  // Dispatcher owns the queued packet and releases it after transmission.
-  if (flood) this->last_advert_ms_ = millis();
-  this->advert_retry_after_ms_ = 0;
-  ESP_LOGD(TAG, "self-advert queued: '%s' type=%d (%u bytes)", this->node_name_.c_str(), adv_type, (unsigned) len);
+  if (flood) {
+    mesh_->sendFlood(pkt);
+    last_flood_advert_ms_ = millis(); flood_retry_pending_ = false; ++tx_flood_adverts_queued_;
+  } else {
+    mesh_->sendZeroHop(pkt);
+    last_zero_hop_advert_ms_ = millis(); zero_hop_retry_pending_ = false; ++tx_zero_hop_adverts_queued_;
+  }
+  // Dispatcher owns the queued packet.
+  ESP_LOGD(TAG, "self-advert queued: '%s' %s type=%d (%u bytes)", node_name_.c_str(), flood ? "flood" : "zero-hop", adv_type, (unsigned) len);
   return true;
 }
 
@@ -1408,6 +1406,7 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
            name, parser.getType(),
            parser.hasLatLon() ? " (has GPS)" : "");
   this->owner_->bump_rtc_from_mesh(timestamp);
+  if (parser.isValid() && !id.matches(self_id)) ++owner_->rx_adverts_;
   if (parser.isValid() && parser.hasName() && !id.matches(self_id))
     owner_->tcp_note_contact_(id, parser.getType(), name, timestamp,
        parser.hasLatLon() ? parser.getIntLat() : 0, parser.hasLatLon() ? parser.getIntLon() : 0);
@@ -1562,7 +1561,7 @@ void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, co
     const uint8_t count = data[6], order = data[9], prefix = data[10];
     const uint32_t now = millis();
     std::vector<const MeshCoreComponent::Neighbor *> active;
-    for (const auto &n : owner_->neighbors_) if (now - n.seen < 7200000U) active.push_back(&n);
+    for (const auto &n : owner_->neighbors_) if (now - n.seen < owner_->neighbor_timeout_ms_) active.push_back(&n);
     std::sort(active.begin(), active.end(), [now, order](const auto *a, const auto *b) {
       if (order == 0) return now - a->seen < now - b->seen;
       if (order == 1) return now - a->seen > now - b->seen;
@@ -1663,20 +1662,29 @@ void MeshCoreComponent::publish_stats_() {
   const uint32_t delta = tx - last_tx_airtime_;
   last_tx_airtime_ = tx;
   last_stats_ms_ = now;
+  neighbors_.erase(std::remove_if(neighbors_.begin(), neighbors_.end(), [this, now](const Neighbor &n) {
+    return now - n.seen >= neighbor_timeout_ms_;
+  }), neighbors_.end());
   if (last_message_sensor_) {
     std::string summary;
     for (const auto &n : neighbors_) {
-      if (now - n.seen >= 7200000U) continue;
-      char item[85];
-      snprintf(item, sizeof(item), "%s%s [%02x%02x] %d dBm", summary.empty() ? "" : "; ", n.name, n.key[0], n.key[1], n.rssi);
+      const uint32_t age_min = (now - n.seen) / 60000U;
+      char item[100];
+      snprintf(item, sizeof(item), "%s%s [%02x%02x] %d dBm, %uh %02um ago", summary.empty() ? "" : "; ", n.name, n.key[0], n.key[1], n.rssi, (unsigned) (age_min / 60U), (unsigned) (age_min % 60U));
       if (summary.size() + strlen(item) > 250) break;
       summary += item;
     }
     last_message_sensor_->publish_neighbor_summary(summary.empty() ? "No direct repeater heard" : summary);
   }
   if (!sensors_) return;
-  size_t active = 0;
-  for (const auto &n : neighbors_) if (now - n.seen < 7200000U) ++active;
+  const size_t active = neighbors_.size();
+  sensors_->publish_rx_adverts(rx_adverts_);
+  sensors_->publish_rx_channel_messages(rx_channel_messages_);
+  sensors_->publish_rx_direct_messages(rx_direct_messages_);
+  sensors_->publish_tx_zero_hop_adverts_queued(tx_zero_hop_adverts_queued_);
+  sensors_->publish_tx_flood_adverts_queued(tx_flood_adverts_queued_);
+  sensors_->publish_radio_rx_packets(radio_wrapper_->getPacketsRecv());
+  sensors_->publish_radio_rx_errors(radio_wrapper_->getPacketsRecvErrors());
   sensors_->publish_rx_packets(mesh_->getNumRecvFlood() + mesh_->getNumRecvDirect());
   sensors_->publish_tx_packets(mesh_->getNumSentFlood() + mesh_->getNumSentDirect());
   sensors_->publish_forward_allowed(forward_allowed_);
