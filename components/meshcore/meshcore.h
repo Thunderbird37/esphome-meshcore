@@ -67,6 +67,7 @@ class EsphomeMesh : public mesh::Mesh {
   /// In repeater role we let everything through; the dispatcher's
   /// dedup tables and path-length checks still keep the network sane.
   bool allowPacketForward(const mesh::Packet *packet) override;
+  float getAirtimeBudgetFactor() const override { return 19.0f; }
 
  private:
   MeshCoreComponent *owner_;
@@ -90,6 +91,24 @@ class MeshCoreTextSensor : public Component {
 class MeshCoreSensorBundle : public Component {
  public:
   void set_rssi_sensor(sensor::Sensor *s) { this->rssi_ = s; }
+  void set_rx_packets_sensor(sensor::Sensor *s) { rx_packets_ = s; }
+  void publish_rx_packets(float v) { if (rx_packets_ != nullptr) rx_packets_->publish_state(v); }
+  void set_tx_packets_sensor(sensor::Sensor *s) { tx_packets_ = s; }
+  void publish_tx_packets(float v) { if (tx_packets_ != nullptr) tx_packets_->publish_state(v); }
+  void set_forward_allowed_sensor(sensor::Sensor *s) { forward_allowed_ = s; }
+  void publish_forward_allowed(float v) { if (forward_allowed_ != nullptr) forward_allowed_->publish_state(v); }
+  void set_forward_denied_sensor(sensor::Sensor *s) { forward_denied_ = s; }
+  void publish_forward_denied(float v) { if (forward_denied_ != nullptr) forward_denied_->publish_state(v); }
+  void set_tx_airtime_sensor(sensor::Sensor *s) { tx_airtime_ = s; }
+  void publish_tx_airtime(float v) { if (tx_airtime_ != nullptr) tx_airtime_->publish_state(v); }
+  void set_rx_airtime_sensor(sensor::Sensor *s) { rx_airtime_ = s; }
+  void publish_rx_airtime(float v) { if (rx_airtime_ != nullptr) rx_airtime_->publish_state(v); }
+  void set_noise_floor_sensor(sensor::Sensor *s) { noise_floor_ = s; }
+  void publish_noise_floor(float v) { if (noise_floor_ != nullptr) noise_floor_->publish_state(v); }
+  void set_neighbors_sensor(sensor::Sensor *s) { neighbors_ = s; }
+  void publish_neighbors(float v) { if (neighbors_ != nullptr) neighbors_->publish_state(v); }
+  void set_tx_duty_cycle_sensor(sensor::Sensor *s) { tx_duty_cycle_ = s; }
+  void publish_tx_duty_cycle(float v) { if (tx_duty_cycle_ != nullptr) tx_duty_cycle_->publish_state(v); }
   void set_snr_sensor(sensor::Sensor *s) { this->snr_ = s; }
   void set_battery_sensor(sensor::Sensor *s) { this->battery_ = s; }
 
@@ -105,6 +124,15 @@ class MeshCoreSensorBundle : public Component {
 
  protected:
   sensor::Sensor *rssi_{nullptr};
+  sensor::Sensor *rx_packets_{nullptr};
+  sensor::Sensor *tx_packets_{nullptr};
+  sensor::Sensor *forward_allowed_{nullptr};
+  sensor::Sensor *forward_denied_{nullptr};
+  sensor::Sensor *tx_airtime_{nullptr};
+  sensor::Sensor *rx_airtime_{nullptr};
+  sensor::Sensor *noise_floor_{nullptr};
+  sensor::Sensor *neighbors_{nullptr};
+  sensor::Sensor *tx_duty_cycle_{nullptr};
   sensor::Sensor *snr_{nullptr};
   sensor::Sensor *battery_{nullptr};
 };
@@ -125,6 +153,10 @@ class MeshCoreComponent : public Component {
   void set_flood_limits(uint8_t all, uint8_t unscoped, uint8_t advert) { flood_max_ = all; flood_max_unscoped_ = unscoped; flood_max_advert_ = advert; }
   void add_region(const std::string &name);
   bool allow_forward(const mesh::Packet *packet);
+  void set_forwarding_enabled(bool enabled) { forwarding_enabled_ = enabled; }
+  bool forwarding_enabled() const { return repeater_ && forwarding_enabled_; }
+  void note_neighbor(const mesh::Identity &id);
+  void publish_stats_();
   uint32_t forward_allowed() const { return forward_allowed_; }
   uint32_t forward_denied() const { return forward_denied_; }
    void set_gps_location(float latitude, float longitude) {
@@ -188,6 +220,10 @@ class MeshCoreComponent : public Component {
    uint8_t flood_max_{16}, flood_max_unscoped_{5}, flood_max_advert_{5};
    std::vector<TransportKey> region_keys_;
    uint32_t forward_allowed_{0}, forward_denied_{0};
+   bool forwarding_enabled_{true};
+   struct Neighbor { uint8_t key[32]; uint32_t seen; };
+   std::vector<Neighbor> neighbors_;
+   uint32_t last_stats_ms_{0}, last_tx_airtime_{0}, stats_start_ms_{0};
    // How often a repeater re-broadcasts its self-advert. 0 = boot only.
    // Default 1800 s (30 min) matches upstream simple_repeater's
    // duty-cycle-conscious cadence. Companion role ignores this.
