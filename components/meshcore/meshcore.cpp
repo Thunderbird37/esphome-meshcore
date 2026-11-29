@@ -601,6 +601,37 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       }
       break;
     }
+    case 11: { // Onboarding may re-submit the current radio settings.
+      if (len != 11 && len != 12) { err(6); break; }
+      uint32_t freq, bw;
+      memcpy(&freq, data + 1, 4);
+      memcpy(&bw, data + 5, 4);
+      const uint32_t configured_freq = static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f);
+      const uint32_t configured_bw = static_cast<uint32_t>(LORA_BW * 1000 + 0.5f);
+      ESP_LOGD(TAG, "TCP radio request: freq=%u kHz bw=%u Hz SF=%u CR=4/%u companion_repeat=%u",
+               (unsigned) freq, (unsigned) bw, (unsigned) data[9], (unsigned) data[10],
+               (unsigned) (len == 12 ? data[11] : 0));
+      // The companion's repeat flag is independent of the YAML repeater role.
+      // Never change the shared radio or HA forwarding state from this interface.
+      if (freq == configured_freq && bw == configured_bw &&
+          data[9] == LORA_SF && data[10] == LORA_CR &&
+          (len == 11 || data[11] == 0)) {
+        ESP_LOGI(TAG, "TCP companion confirmed YAML radio parameters; repeater unchanged");
+        ok();
+      } else {
+        ESP_LOGW(TAG, "TCP radio request differs from YAML/companion mode; radio unchanged");
+        err(6);
+      }
+      break;
+    }
+    case 12: { // Confirm existing power only.
+      if (len == 2 && static_cast<int8_t>(data[1]) == LORA_TX_POWER) ok();
+      else {
+        ESP_LOGW(TAG, "TCP TX power request differs from YAML; radio unchanged");
+        err(6);
+      }
+      break;
+    }
     case 14: { // Confirm GPS settings, but never enable RF location sharing from onboarding.
       if (len != 9 && len != 13) { err(6); break; }
       int32_t lat, lon;
@@ -620,7 +651,13 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       break;
     }
     case 31: {
-      if (len < 2 || data[1] >= std::max<size_t>(8, channels_.size())) { err(2); break; }
+      if (len < 2) { err(6); break; }
+      ESP_LOGD(TAG, "TCP channel slot requested: %u (slots=%u)", (unsigned) data[1],
+               (unsigned) std::max<size_t>(8, channels_.size()));
+      if (data[1] >= std::max<size_t>(8, channels_.size())) {
+        // Upstream returns NOT_FOUND outside the advertised slot range.
+        err(2); break;
+      }
       out[0] = 18; out[1] = data[1];
       if (data[1] < channels_.size()) {
         const auto &ch = channels_[data[1]];
