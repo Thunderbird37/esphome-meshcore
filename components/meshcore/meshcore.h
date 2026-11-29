@@ -238,6 +238,9 @@ class MeshCoreComponent : public Component {
   void tcp_close_();
   bool tcp_frame_(const uint8_t *data, size_t len);
   void tcp_command_(const uint8_t *data, size_t len);
+  size_t tcp_slot_count_() const;
+  const ChannelDetails *tcp_channel_at_(size_t slot) const;
+  int tcp_slot_for_(const std::string &name) const;
   std::string tcp_allowed_client_;
   uint16_t tcp_port_{5000};
   int tcp_server_{-1}, tcp_client_{-1};
