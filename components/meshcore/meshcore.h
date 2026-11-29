@@ -40,6 +40,33 @@ namespace meshcore {
 
 class MeshCoreComponent;
 
+// Observe actual RadioLib return values without changing RX behavior.
+struct RadioRxDiagnostics {
+  uint32_t crc{0}, header{0}, spi{0}, other{0}, start{0};
+  int16_t last_error{0};
+  uint32_t last_error_ms{0}, last_log_ms{0}, suppressed{0};
+  bool has_error{false}, logged{false};
+  void record(int16_t error, bool starting);
+};
+
+template<class Base> class DiagnosticRadio : public Base {
+ public:
+  using Base::Base;
+  using Base::readData;
+  using Base::startReceive;
+  RadioRxDiagnostics diagnostics;
+  int16_t readData(uint8_t *data, size_t len) override {
+    const int16_t result = Base::readData(data, len);
+    diagnostics.record(result, false);
+    return result;
+  }
+  int16_t startReceive() override {
+    const int16_t result = Base::startReceive();
+    diagnostics.record(result, true);
+    return result;
+  }
+};
+
 /// MeshCore::Mesh subclass. Surfaces interesting events to the owning
 /// ESPHome component and answers channel-hash lookups from the dispatcher.
 class EsphomeMesh : public mesh::Mesh {
@@ -128,6 +155,20 @@ class MeshCoreSensorBundle : public Component {
   void publish_radio_rx_packets(float v) { if (radio_rx_packets_) radio_rx_packets_->publish_state(v); }
   void set_radio_rx_errors_sensor(sensor::Sensor *s) { radio_rx_errors_ = s; }
   void publish_radio_rx_errors(float v) { if (radio_rx_errors_) radio_rx_errors_->publish_state(v); }
+  void set_radio_crc_errors_sensor(sensor::Sensor *s) { radio_crc_errors_ = s; }
+  void publish_radio_crc_errors(float v) { if (radio_crc_errors_) radio_crc_errors_->publish_state(v); }
+  void set_radio_header_errors_sensor(sensor::Sensor *s) { radio_header_errors_ = s; }
+  void publish_radio_header_errors(float v) { if (radio_header_errors_) radio_header_errors_->publish_state(v); }
+  void set_radio_spi_errors_sensor(sensor::Sensor *s) { radio_spi_errors_ = s; }
+  void publish_radio_spi_errors(float v) { if (radio_spi_errors_) radio_spi_errors_->publish_state(v); }
+  void set_radio_other_errors_sensor(sensor::Sensor *s) { radio_other_errors_ = s; }
+  void publish_radio_other_errors(float v) { if (radio_other_errors_) radio_other_errors_->publish_state(v); }
+  void set_radio_rx_start_errors_sensor(sensor::Sensor *s) { radio_rx_start_errors_ = s; }
+  void publish_radio_rx_start_errors(float v) { if (radio_rx_start_errors_) radio_rx_start_errors_->publish_state(v); }
+  void set_radio_last_error_sensor(sensor::Sensor *s) { radio_last_error_ = s; }
+  void publish_radio_last_error(float v) { if (radio_last_error_) radio_last_error_->publish_state(v); }
+  void set_radio_last_error_uptime_sensor(sensor::Sensor *s) { radio_last_error_uptime_ = s; }
+  void publish_radio_last_error_uptime(float v) { if (radio_last_error_uptime_) radio_last_error_uptime_->publish_state(v); }
   void set_rx_packets_sensor(sensor::Sensor *s) { rx_packets_ = s; }
   void publish_rx_packets(float v) { if (rx_packets_ != nullptr) rx_packets_->publish_state(v); }
   void set_tx_packets_sensor(sensor::Sensor *s) { tx_packets_ = s; }
@@ -170,6 +211,13 @@ class MeshCoreSensorBundle : public Component {
   sensor::Sensor *tx_flood_adverts_queued_{nullptr};
   sensor::Sensor *radio_rx_packets_{nullptr};
   sensor::Sensor *radio_rx_errors_{nullptr};
+  sensor::Sensor *radio_crc_errors_{nullptr};
+  sensor::Sensor *radio_header_errors_{nullptr};
+  sensor::Sensor *radio_spi_errors_{nullptr};
+  sensor::Sensor *radio_other_errors_{nullptr};
+  sensor::Sensor *radio_rx_start_errors_{nullptr};
+  sensor::Sensor *radio_last_error_{nullptr};
+  sensor::Sensor *radio_last_error_uptime_{nullptr};
   sensor::Sensor *tx_packets_{nullptr};
   sensor::Sensor *forward_allowed_{nullptr};
   sensor::Sensor *forward_denied_{nullptr};
@@ -406,10 +454,10 @@ class MeshCoreComponent : public Component {
   // Concrete radio type chosen at compile time from the YAML radio:
   // selector. RadioLibWrapper is the common base both wrappers share.
 #if defined(USE_SX1262)
-  using ConcreteRadio = CustomSX1262;
+  using ConcreteRadio = DiagnosticRadio<CustomSX1262>;
   using ConcreteRadioWrapper = CustomSX1262Wrapper;
 #elif defined(USE_SX1276)
-  using ConcreteRadio = CustomSX1276;
+  using ConcreteRadio = DiagnosticRadio<CustomSX1276>;
   using ConcreteRadioWrapper = CustomSX1276Wrapper;
 #endif
 
