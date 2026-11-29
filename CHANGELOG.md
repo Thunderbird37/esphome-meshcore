@@ -9,3 +9,5 @@
 - Public configuration examples, security notes, build workflow and RF acceptance checklist.
 
 Earlier TCP onboarding and channel listing were verified on a single device. New functionality requires full build and hardware validation; this is not a stable release.
+
+- Separate zero-hop (4h) and flood (48h) schedules, local-only boot advert, configurable neighbor lifetime (72h), last-heard age, raw radio RX/error and accepted advert/chat diagnostics; preserve legacy explicit flood interval alias. Fix sample forwarding switch startup mode.
