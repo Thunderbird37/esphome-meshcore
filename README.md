@@ -500,3 +500,8 @@ Limits are 0–63 hops; zero disables the corresponding flood class. Direct rout
 ### Repeater monitoring
 
 Optional `sensor: - platform: meshcore` fields: `rx_packets`, `tx_packets`, `forward_allowed`, `forward_denied`, `tx_airtime`, `rx_airtime`, `noise_floor`, `neighbors`, `tx_duty_cycle`. Counters and airtime (seconds) since radio start; duty cycle percent over the previous approximately 60 seconds; neighbors counts up to 32 directly heard repeater identities seen in the last two hours. Forward counters are policy decisions, not completed retransmissions. Moderate flood loop checking mirrors upstream. The dispatcher airtime budget factor is 19 (nominal 5% token refill; not a regulatory compliance guarantee). Use a template switch with `id(mesh_hub).forwarding_enabled()` and `id(mesh_hub).set_forwarding_enabled(bool)` to suspend transit; local radio and adverts remain active, state resets at boot. Remote MeshCore administration is not implemented. New code requires device build and RF verification.
+
+
+### Experimental remote read-only access
+
+Set `remote_password: !secret meshcore_remote_password` in the repeater configuration to enable a single password-authenticated read-only session, expiring after 30 minutes of inactivity. Use a random 12–31 character printable ASCII password without spaces. Login timestamps are persisted; request timestamps checked during the session. Login/status/owner info use the upstream v1.17.1 wire format. Only unscoped requests are supported. No CLI, write access, reboot, or remote configuration. Status RX/TX counts are dispatcher counts, RX error count is not wired yet. Build and client interoperability remain untested. Do not publish credentials.
