@@ -1,507 +1,247 @@
-# esphome-meshcore
+# ESPHome MeshCore
 
-An [ESPHome](https://esphome.io) external component that embeds the
-[MeshCore](https://github.com/meshcore-dev/MeshCore) LoRa mesh library
-into an ESP32-based ESPHome node. Lets you build a Home Assistant
-connected mesh endpoint without writing PlatformIO firmware from
-scratch.
+An ESPHome external component for running a [MeshCore](https://github.com/meshcore-dev/MeshCore) LoRa node alongside Home Assistant sensors and automations. This fork adds regional repeater routing, RF-switch support, diagnostics and an optional TCP Companion interface.
 
-> Status: **builds end-to-end** against ESPHome 2026.5 + arduino-esp32
-> 3.3.8 + MeshCore 1.17.x (RadioLib pinned to the exact commit upstream
-> builds against). Validated on Heltec WiFi LoRa 32 V3 (SX1262) and TTGO
-> T-Beam (SX1276). Identity persists across reboots, RTC learns time from
-> the mesh, channel messaging is wire-compatible with upstream
-> `BaseChatMesh`. See [Roadmap](#roadmap) for what's still open.
+> **Experimental development firmware.** ESPHome 2026.11.1 / Arduino / PlatformIO, classic ESP32 + Waveshare Core1262-868M: an earlier build was installed successfully and the iOS app connected over TCP and listed configured channels. The latest contact, message persistence, dynamic-channel, telemetry and scope changes still require compilation and RF/client verification. Do not deploy as unattended public infrastructure until tested. This project is not an official MeshCore or ESPHome release.
 
-## Layout
+## Features
 
+| Feature | Implementation status |
+|---|---|
+| SX1262 / SX1276 / SX1278 radio | Existing upstream component and fork; verify board-specific wiring |
+| ESPHome channel TX/RX, persistent identity, HA sensors/actions | Existing functionality |
+| Repeater | Flood limits, moderate loop detection, regional allowlist, periodic adverts, HA forwarding control |
+| TCP Companion | Optional one-client IPv4 allowlist, channel chat, app onboarding, device info |
+| Regional chat | Public/hashtag PSKs, per-channel fixed outgoing scopes, allowed TCP scope selection |
+| App-owned channels | 16 total slots; reserved Public slot, persistent writable non-YAML slots |
+| Contacts and direct messages | Bounded 32-contact store, signed-advert discovery, direct/flood chat and ACK handling; experimental |
+| Repeater management | Password-authenticated read-only inbound status/telemetry/neighbor requests; outbound login/status and repeater CLI frames; experimental |
+| Weather telemetry | Optional existing ESPHome sensor IDs, CayenneLPP local and authenticated remote requests |
+| Inbox | Bounded RAM queues, optional flash snapshot of up to 16 unread messages |
+| HA diagnostics | Packet/airtime counters, noise floor, direct repeater count and summary |
+
+No BLE Companion interface, full upstream Companion command set, room-server implementation, persistent full chat history, or global topology map. Incoming remote administration is read-only: no remote reboot/configuration/CLI execution. TCP protocol level 8 is advertised for supported commands; not full upstream v13 compatibility.
+
+## Installation
+
+Requires ESP32 with the Arduino framework and PlatformIO toolchain. The code uses the pinned MeshCore `companion-v1.17.1` and RadioLib commit `6d8934836678d8894e3d556550475b37dce3e2b6`. Do not also configure ESPHome SPI or a native LoRa component for the same radio. Use a suitable antenna and power supply.
+
+```yaml
+esp32:
+  board: heltec_wifi_lora_32_V3
+  toolchain: platformio
+  framework:
+    type: arduino
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/Thunderbird37/esphome-meshcore.git
+      ref: main
+    components: [meshcore]
+    refresh: 1h
 ```
-esphome-meshcore/
-├── components/
-│   └── meshcore/
-│       ├── __init__.py          # hub schema + lib_deps + radio defines
-│       ├── meshcore.h           # MeshCoreComponent + EsphomeMesh + sub-sensors
-│       ├── meshcore.cpp         # setup() / loop() / send_text_message() / mesh callbacks
-│       ├── automation.h         # SendTextMessageAction
-│       ├── sensor/
-│       │   └── __init__.py      # rssi / snr / battery_voltage sensors
-│       └── text_sensor/
-│           └── __init__.py      # last_message text_sensor
-├── libs/
-│   └── ed25519/                 # vendored orlp/ed25519 (MeshCore needs ed_25519.h)
-│       ├── library.json
-│       └── src/                 # add_scalar.c, fe.c, ge.c, key_exchange.c, ...
-├── example.yaml                 # minimal end-to-end YAML
-└── README.md
-```
 
-## Quick start
+Pin a tested commit SHA instead of a moving branch for deployed devices. Use `refresh: 0s` while developing. If an editor reports an outdated schema, restart Device Builder or pin the intended SHA before building.
 
-> **Requires `framework: arduino`** on the ESP32. MeshCore and RadioLib
-> pull in `<SPI.h>`, `<Arduino.h>`, and friends that don't exist under
-> the esp-idf framework. The component fails config validation with a
-> clear message if you try `framework: esp-idf`.
+See [example.yaml](example.yaml) for a complete local-checkout configuration and [examples/tcp-companion.yaml](examples/tcp-companion.yaml) for a complete TCP/repeater/telemetry example. Set your own Wi-Fi credentials and IP in `secrets.yaml`; never commit secrets.
 
-1. Drop the repo into your ESPHome YAML:
+### Radio wiring
 
-   ```yaml
-   external_components:
-     - source:
-         type: git
-         url: https://github.com/Thunderbird37/esphome-meshcore.git
-         ref: main
-         refresh: 0s        # while iterating; remove once you pin a tag
-       components: [meshcore]
-   ```
-
-2. Configure the hub against your LoRa module pins. Note we own the
-   SPI bus directly — do **not** also add an `spi:` block. MeshCore's
-   helpers call `SPI.begin()` internally with the pins we provide.
-
-   ```yaml
-   meshcore:
-     id: mesh_hub
-     radio: sx1262
-     sclk_pin: GPIO9
-     miso_pin: GPIO11
-     mosi_pin: GPIO10
-     cs_pin: GPIO8
-     dio1_pin: GPIO14
-     reset_pin: GPIO12
-     busy_pin: GPIO13
-     firmware_version: "1.0.0"
-     owner.info:
-       name: "John Doe"
-       serial: "SN-2026-0001"
-     channels:
-       - name: "Public"
-         key: "izOH6cXN6mrJ5e26oRXNcg=="
-
-   text_sensor:
-     - platform: meshcore
-       meshcore_id: mesh_hub
-       last_message:
-         name: "Mesh Last Message"
-
-   sensor:
-     - platform: meshcore
-       meshcore_id: mesh_hub
-       rssi:
-         name: "Mesh Last RSSI"
-       snr:
-         name: "Mesh Last SNR"
-       battery_voltage:
-         name: "Mesh Battery Voltage"
-   ```
-
-3. Send a message from a HA automation or button:
-
-   ```yaml
-   button:
-     - platform: template
-       name: "Send Mesh Message"
-       on_press:
-         then:
-           - meshcore.send_text_message:
-               id: mesh_hub
-               channel: "Public"
-               text: "Hello from ESPHome!"
-   ```
-
-See [`example.yaml`](./example.yaml) for a complete file.
-
-## Configuration reference
-
-### `meshcore:` block
-
-| Field | Required? | Default | Notes |
-|---|---|---|---|
-| `id` | yes | — | ESPHome component id; how other platforms reference this hub |
-| `radio` | yes | — | One of `sx1262`, `sx1276`, `sx1278` |
-| `sclk_pin` | yes | — | LoRa SPI clock |
-| `miso_pin` | yes | — | LoRa SPI MISO |
-| `mosi_pin` | yes | — | LoRa SPI MOSI |
-| `cs_pin` | yes | — | LoRa SPI chip-select |
-| `reset_pin` | yes | — | LoRa reset line |
-| `busy_pin` | sx126x only | — | SX126x BUSY line. Required for `radio: sx1262`, must be omitted for sx127x |
-| `dio0_pin` | sx127x only | — | SX127x packet-done IRQ. Required for `sx1276`/`sx1278`, must be omitted for sx126x |
-| `dio1_pin` | sx126x only | — | SX126x: required (only IRQ line). SX127x: optional; omit on boards that don't wire DIO1 (T-Beam classic, Heltec V1) — RadioLib falls back to polling |
-| `frequency` | no | `869.618` MHz | Override for non-EU868 regions (US: 906–927 MHz, AU: 915–928 MHz, AS: 433 MHz). Range 137–1020 MHz |
-| `bandwidth` | no | `62.5` kHz | One of `7.8 / 10.4 / 15.6 / 20.8 / 31.25 / 41.7 / 62.5 / 125 / 250 / 500` kHz |
-| `spreading_factor` | no | `8` | Range 5–12. Lower = faster + shorter range |
-| `coding_rate` | no | `5` | Range 5–8 (interpreted as 4/`N`) |
-| `tx_power` | no | `17` dBm | Range -9 to 22. SX1276 PA_BOOST tops out around 17 with RadioLib defaults |
-| `tcxo_voltage` | sx126x only | `1.6` V | Range 0.0–3.3 V. Set to 0 for boards with XOSC instead of TCXO |
-| `dio2_as_rf_switch` | sx126x only | `false` | Some boards wire DIO2 to a PA T/R switch instead of a fixed pin |
-| `rxen_pin` | no | — | External RF switch GPIO, paired with txen_pin (SX1262 only) |
-| `txen_pin` | no | — | External RF switch GPIO, paired with rxen_pin (SX1262 only) |
-| `rf_switch_inverted` | no | `false` | Swap RX/TX control assignments; both low in idle. Cannot combine external pins with DIO2 switching. |
-| `rx_boosted_gain` | sx126x only | `false` | SX1262 high-sensitivity RX. ~5 mA more current draw |
-| `node_name` | no | `esphome-mesh` | Up to 32 bytes. Becomes both the contact-list label and the chat sender prefix |
-| `role` | no | `companion` | One of `companion` (RX/TX only), `repeater` (also flood-forwards traffic) |
-| `private_key` | no | (auto) | Hex string: 64 bytes (prv only) or 96 bytes (prv+pub). When set, overrides the NVS cache and pins identity across reflashes. Use `!secret` |
-| `firmware_version` | no | — | Firmware version string included in self-advert packets |
-| `owner.info` | no | — | Owner identification info included in self-advert packets; see [Owner info](#owner-info) below |
-| `path.hash.mode` | no | `4` | Path hash length: `4` (full), `3`, or `2` bytes |
-| `battery_pin` | no | — | ADC pin for `mesh::MainBoard::getBattMilliVolts` if your board exposes a battery divider |
-| `gps_latitude` | no | — | Latitude for self-advert packets (used with `gps_longitude`) |
-| `gps_longitude` | no | — | Longitude for self-advert packets (used with `gps_latitude`) |
-| `channels` | no | `[]` | List of `name` + `key` entries; see channel reference below |
-
-### `firmware_version` in self-advert
-
-Set `firmware_version` on the `meshcore:` block to include the firmware
-version in your node's self-advert packet. Other nodes will display the
-version in their node lists.
+Example Heltec WiFi LoRa 32 V3 (SX1262); verify your board revision:
 
 ```yaml
 meshcore:
   id: mesh_hub
-  radio: sx1262
-  # ... pins ...
-  firmware_version: "1.2.0"
-  channels:
-    - name: "Public"
-      key: "izOH6cXN6mrJ5e26oRXNcg=="
-```
-
-### `owner.info` in self-advert
-
-Set `owner.info` on the `meshcore:` block to include owner identification
-information in your node's self-advert packet. When a node is lost, other
-nodes in the mesh can see the owner details to return it.
-
-```yaml
-meshcore:
-  id: mesh_hub
-  radio: sx1262
-  # ... pins ...
-  owner.info:
-    name: "Jane Doe"
-    serial: "SN-2026-0042"
-    model: "heltec_v3"
-  channels:
-    - name: "Public"
-      key: "izOH6cXN6mrJ5e26oRXNcg=="
-```
-
-| Field | Required? | Notes |
-|---|---|---|
-| `name` | no | Owner's name |
-| `serial` | no | Device serial number |
-| `model` | no | Device model (e.g., `heltec_v3`, `t-beam`) |
-
-### `path.hash.mode` in self-advert
-
-Set `path.hash.mode` on the `meshcore:` block to control the length of
-the path hash used in self-advert packets. This reduces packet overhead
-by shortening the hash portion of the packet.
-
-```yaml
-meshcore:
-  id: mesh_hub
-  radio: sx1262
-  # ... pins ...
-  path.hash.mode: 2  # Use 2-byte path hash instead of default 4
-  channels:
-    - name: "Public"
-      key: "izOH6cXN6mrJ5e26oRXNcg=="
-```
-
-Valid values:
-- `4` (default): Full 4-byte path hash
-- `3`: 3-byte path hash (saves 1 byte per advert)
-- `2`: 2-byte path hash (saves 2 bytes per advert)
-
-### `channels:` entries
-
-| Field | Required? | Notes |
-|---|---|---|
-| `name` | yes | Human-readable label, must match what other clients use for the same PSK |
-| `key` | yes | Pre-shared key. Accepts either base64 (`izOH6cXN6mrJ5e26oRXNcg==`) or hex (`f8f5e10540e58c73170ec33d1b7194bf`). Must decode to 16 or 32 bytes |
-
-The upstream MeshCore "Public" channel PSK is
-`izOH6cXN6mrJ5e26oRXNcg==`. Use a different key for a private channel
-(generate with `openssl rand 16 | base64`).
-
-### `text_sensor:` (sub-platform)
-
-```yaml
-text_sensor:
-  - platform: meshcore
-    meshcore_id: <hub id>
-    last_message:        # optional; only added if you list it
-      name: "Mesh Last Message"
-```
-
-Publishes the parsed `"<sender>: <text>"` string from the most recent
-`PAYLOAD_TYPE_GRP_TXT` packet on any configured channel.
-
-### `sensor:` (sub-platform)
-
-```yaml
-sensor:
-  - platform: meshcore
-    meshcore_id: <hub id>
-    rssi:                # optional
-      name: "Mesh Last RSSI"
-    snr:                 # optional
-      name: "Mesh Last SNR"
-    battery_voltage:     # optional; needs battery_pin on the hub
-      name: "Mesh Battery Voltage"
-```
-
-`rssi`/`snr` reflect the most recent received packet. `battery_voltage`
-samples once a minute via `mesh::MainBoard::getBattMilliVolts`.
-
-### `on_message` trigger
-
-You can use the `on_message` trigger on the `meshcore` hub to process incoming messages dynamically. The trigger exposes `channel`, `payload`, `rssi`, and `snr` variables for use in lambdas and conditions.
-
-```yaml
-meshcore:
-  id: mesh_hub
-  # ... other config ...
-  on_message:
-    then:
-      - if:
-          condition:
-            lambda: 'return channel == "Public";'
-          then:
-            - logger.log:
-                format: "Received public message: %s (RSSI: %.1f, SNR: %.1f)"
-                args: ['payload.c_str()', 'rssi', 'snr']
-```
-
-### GPS coordinates in self-advert
-
-Set `gps_latitude` and `gps_longitude` on the `meshcore:` block to include
-GPS coordinates in your node's self-advert packet. Other nodes that receive
-the advert will store the location in their routing tables, enabling
-location-based routing (hops, distance estimates) and letting you see where
-nodes live on a map.
-
-```yaml
-meshcore:
-  id: mesh_hub
-  radio: sx1262
-  # ... pins ...
-  gps_latitude: 37.7749
-  gps_longitude: -122.4194
-  channels:
-    - name: "Public"
-      key: "izOH6cXN6mrJ5e26oRXNcg=="
-```
-
-Both fields use ESPHome's `cv.latitude` / `cv.longitude` validators
-(±90 / ±180 range). Leave them unset if the node has no GPS fix — the
-advert is sent with `lat = 0, lon = 0` which upstream tools treat as
-"unknown location".
-
-### `meshcore.send_text_message` action (formerly `meshcore.send_message`)
-
-The `meshcore.send_text_message` action builds and sends a group text
-message to all nodes on a configured channel.
-
-```yaml
-meshcore.send_text_message:
-  id: mesh_hub
-  channel: "Public"
-  text: "Hello from ESPHome!"
-```
-
-If `channel` is omitted, the message is sent on the first configured
-channel (matching the legacy `meshcore.send_message` behaviour):
-
-```yaml
-meshcore.send_text_message:
-  id: mesh_hub
-  text: "Hello on the default channel!"
-```
-
-**Template support:** Both `text` and `channel` support template values
-for dynamic content:
-
-```yaml
-- meshcore.send_text_message:
-    id: mesh_hub
-    channel: !lambda 'return "channel_" + to_string(id(my_number));'
-    text: !lambda 'return sprintf("Hello at %02d:%02d", now().hour, now().minute);'
-```
-
-> **Note:** `meshcore.send_message` is a deprecated alias for
-> `meshcore.send_text_message`. It will be removed in a future release.
-
-### `meshcore.send_self_advert` action
-
-Manually trigger a self-advert broadcast. Useful for button presses or
-periodic triggers to re-advertise your node's presence in the mesh.
-
-```yaml
-button:
-  - platform: template
-    name: "Re-advertise Node"
-    on_press:
-      then:
-        - meshcore.send_self_advert:
-            id: mesh_hub
-```
-
-| Field | Required? | Notes |
-|---|---|---|
-| `id` | yes | The meshcore hub id |
-| `channel` | no | Channel name (must match a configured channel). Omitted = first configured channel |
-| `text` | yes | Message text. Supports templatable values |
-
-## Board examples
-
-### Heltec WiFi LoRa 32 V3 (SX1262)
-
-```yaml
-meshcore:
   radio: sx1262
   sclk_pin: GPIO9
   miso_pin: GPIO11
   mosi_pin: GPIO10
   cs_pin: GPIO8
-  dio1_pin: GPIO14
   reset_pin: GPIO12
+  dio1_pin: GPIO14
   busy_pin: GPIO13
   tcxo_voltage: 1.6
   dio2_as_rf_switch: true
-  rx_boosted_gain: true
+  frequency: 869.618
+  bandwidth: 62.5
+  spreading_factor: 8
+  coding_rate: 8
+  tx_power: 2
+  node_name: ExampleNode
+  channels:
+    - name: Public
 ```
 
-### TTGO T-Beam (SX1276)
+For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen_pin` and `txen_pin`, disable `dio2_as_rf_switch`, and set `rf_switch_inverted` only if the hardware requires swapped assignments. Both pins are low at idle. Verify the module polarity and TCXO voltage against its revision; never transmit without an antenna. SX127x uses DIO0 instead of BUSY and optional DIO1; see [examples/sx1276.yaml](examples/sx1276.yaml). Match the local network's frequency/BW/SF/CR rather than assuming the example is correct in every region.
 
-```yaml
-i2c:                     # AXP192 PMIC + OLED live on bus 0
-  sda: GPIO21
-  scl: GPIO22
+## Configuration
 
-meshcore:
-  radio: sx1276
-  sclk_pin: GPIO5
-  miso_pin: GPIO19
-  mosi_pin: GPIO27
-  cs_pin: GPIO18
-  dio0_pin: GPIO26
-  reset_pin: GPIO23
-  # dio1_pin omitted -- T-Beam doesn't wire it; RadioLib polls
-  tx_power: 17           # SX1276 PA_BOOST tops out here
-```
+| Setting | Default / description |
+|---|---|
+| `radio` | Required: sx1262, sx1276, sx1278 |
+| `sclk_pin`, `miso_pin`, `mosi_pin`, `cs_pin`, `reset_pin` | Required, board-specific |
+| `busy_pin`, `dio1_pin` | Required for SX1262 |
+| `dio0_pin` | Required for SX127x; DIO1 optional |
+| `frequency`, `bandwidth` | 869.618 MHz, 62.5 kHz |
+| `spreading_factor`, `coding_rate` | 8, 5 (CR 4/5); match local mesh |
+| `tx_power` | 17 dBm default; verify permitted ERP/EIRP, hardware and antenna |
+| `tcxo_voltage`, `dio2_as_rf_switch`, `rx_boosted_gain` | 1.6 V, false, false (SX1262) |
+| `rxen_pin`, `txen_pin`, `rf_switch_inverted` | Optional paired external RF switch pins; false |
+| `node_name` | esphome-mesh; use a unique name, max 31 UTF-8 bytes for TCP |
+| `private_key` | Optional secret hex identity; otherwise generated and persisted in NVS |
+| `role` | companion (no transit) or repeater |
+| `advert_interval` | 0s = boot only in repeater mode; set e.g. 30min explicitly |
+| `flood_max`, `flood_max_unscoped`, `flood_max_advert` | 16, 5, 5; 0–63 hops; zero disables that class |
+| `regions` | []: no scoped flood transit; allowlist public region names |
+| `channels` | List of name, optional key and optional scope |
+| `gps_latitude`, `gps_longitude` | Optional public advert coordinates; omit for no location |
+| `remote_password` | Optional read-only repeater login secret; official clients commonly limit passwords to 15 characters, use random 12–15 printable ASCII characters without spaces |
+| `tcp_companion` | Optional block; disabled unless configured |
+| `telemetry` | Optional sensor IDs: temperature (°C), humidity (%), pressure (hPa) |
+| `battery_pin` | Optional board voltage input; check hardware scaling |
+| `firmware_version`, `path.hash.mode`, `owner.info` | Existing metadata options; not all are exposed by TCP |
 
-The T-Beam's AXP192 powers the LoRa radio by default, so no PMIC
-component is strictly required. If your radio fails to init with
-`status=-2`, the LoRa LDO is the first thing to suspect.
+### Channels and scopes
 
-## How it works
-
-- The Python `__init__.py` translates each YAML radio param into the
-  compile flags MeshCore's `CustomSX126x` / `CustomSX1276` helpers
-  already read (`P_LORA_*`, `LORA_FREQ`, `LORA_BW`, `LORA_SF`,
-  `LORA_TX_POWER`, `SX126X_DIO3_TCXO_VOLTAGE`, ...). Avoids forking
-  the upstream helpers.
-- We bypass `std_init()` and call RadioLib's `begin()` directly so
-  init failures surface with a numeric error code in the ESPHome log.
-- Build flags enable `RADIOLIB_GODMODE` + `RADIOLIB_STATIC_ONLY` and
-  exclude the ham-radio modules MeshCore doesn't use.
-- `cg.add_library("SPI"|"Wire"|"Preferences", None)` re-enables those
-  Arduino bundled libs, which since [ESPHome 2026.2 are off by
-  default](https://developers.esphome.io/blog/2026/02/12/esp32-arduino-selective-compilation-libraries-disabled-by-default/).
-- `MeshCoreComponent::setup()` brings up MeshCore's `ESP32Board`,
-  `SimpleMeshTables`, `StaticPoolPacketManager`, then constructs a
-  `CustomSX1262` / `CustomSX1276` driven by the `SPI` instance.
-- Identity (96-byte prv+pub blob) is loaded with priority:
-  1. `private_key:` from YAML — pin a deterministic identity across
-     reflashes. Recommended pattern: `private_key: !secret ...`.
-  2. NVS cache via ESPHome's `global_preferences` — the keypair
-     generated on first boot persists across reboots.
-  3. Fresh RNG seed and saved to NVS on first boot.
-- The local RTC starts at MeshCore's 2024-05-15 baseline and learns
-  real time from inbound advert and `PAYLOAD_TYPE_GRP_TXT` timestamps.
-  Persisted to NVS so subsequent boots don't fall back to the
-  baseline. Off-grid nodes converge their clock without WiFi/NTP/GPS.
-- Each YAML `channels[]` entry decodes its PSK, hashes with SHA256 to
-  produce the routing path-hash, and is held in a
-  `std::vector<ChannelDetails>`. `EsphomeMesh::searchChannelsByHash`
-  hands matches back to the dispatcher.
-- Inbound `PAYLOAD_TYPE_GRP_TXT` packets land in
-  `EsphomeMesh::onGroupDataRecv`, get decoded into the
-  `"sender: text"` string, and pushed to the bound `text_sensor`
-  along with RSSI/SNR.
-- `meshcore.send_text_message` builds the
-  `[ts(4)|txt_type(1)|"name: msg\0"]` frame, encrypts it under the
-  channel PSK via `Mesh::createGroupDatagram`, and floods it. Wire-
-  compatible with any other `BaseChatMesh`-derived node.
-- In `role: repeater`, `allowPacketForward` returns true so the
-  dispatcher flood-forwards traffic. The node also broadcasts a
-  self-advert at boot so other nodes can discover it.
-- Trace packets that arrive at this node as their final destination
-  are logged with per-hop SNR (useful for debugging mesh topology
-  from a phone's "trace route" button). Repeater-mode nodes that see
-  trace packets in transit will append their SNR and forward
-  automatically — that's the upstream default behaviour we get for
-  free.
-
-## Notes on the build
-
-- **Vendored ed25519**: MeshCore's `Identity.cpp` includes
-  `<ed_25519.h>` but ships those C files in `lib/ed25519/`, which PIO
-  doesn't pull in when MeshCore is consumed as a library. We mirror
-  that directory under `libs/ed25519/` with a tiny `library.json`,
-  and point `lib_extra_dirs` at it.
-- **Verified**: `esphome compile example.yaml` produces a working
-  ~960 KB `firmware.bin` for `heltec_wifi_lora_32_V3` (SX1262) and
-  ~1.1 MB factory image for `t-beam` (SX1276) including AXP192
-  battery template-sensors and GPS UART.
-
-## Roadmap
-
-- [ ] `advert_interval:` for periodic re-advertising in repeater mode
-      (boot-only currently).
-- [ ] Replace `esp_random()` RNG seed with `RadioNoiseListener` for
-      proper entropy at first boot before the radio has been heard
-      from.
-- [ ] Contact/peer support via `BaseChatMesh` (sender lookup by
-      pubkey, ACKs, paths, contact list management).
-- [ ] Optional `text_sensor` that publishes the *full* `"sender:
-      text"` string vs just `text`, configurable via YAML.
-- [ ] Region map / regulatory presets (use upstream `RegionMap.h`).
-- [ ] Optional BLE Companion Radio mode mirroring upstream's example.
-- [ ] Pin `lib_deps` to a tagged MeshCore release once stable.
-
-## License
-
-This component is licensed under the AGPLv3. It embeds the upstream MeshCore library, which is MIT licensed. The vendored
-`libs/ed25519` is public domain (see `libs/ed25519/src/license.txt`,
-[orlp/ed25519](https://github.com/orlp/ed25519)).
-## Waveshare Core1262-868M external RF switch
-
-The fork supports separate external RF switch pins via RadioLib `setRfSwitchPins`. Configure both pins and disable DIO2 switching. `rf_switch_inverted: true` swaps the RX/TX pin assignments (RXEN low/TXEN high in receive); both pins are low in idle. Waveshare regional documentation disagrees on polarity, so verify your hardware revision before transmitting. The inverted receive setting worked in a native ESPHome receive test; this MeshCore implementation and transmit path are not yet hardware-tested. Start at low output power with a suitable antenna connected. Remove any duplicate GPIO switches and native `sx126x`/`spi` declarations for this radio.
-
-
-### Repeater forwarding policy (fork)
+Chat-channel PSKs and regional routing keys are separate. Public and hashtag keys are public knowledge, not confidential. A non-hashtag private channel requires an explicit 16- or 32-byte key (TCP supports 16-byte keys only). Generate a private 16-byte key with `openssl rand -hex 16` and share it securely.
 
 ```yaml
 meshcore:
-  # Keep existing radio settings.
+  # Add to your existing meshcore block:
   role: repeater
   advert_interval: 30min
   flood_max: 16
   flood_max_unscoped: 5
   flood_max_advert: 5
-  regions: []
-````
+  regions:
+    - de-mitte
+    - de-ni
+    - de-ks-goe
+  channels:
+    - name: MyPrivateChannel
+      key: !secret meshcore_private_channel_key
+    - name: Public
+      scope: de-mitte
+    - name: "#dl-mitte"
+      scope: de-mitte
+    - name: "#ni"
+      scope: de-ni
+    - name: "#test"
+      scope: de-ks-goe
+```
 
-Limits are 0–63 hops; zero disables the corresponding flood class. Direct routing is unchanged. Public region names can be listed with or without the leading #; unknown scoped floods are not forwarded. An empty list permits no scoped floods. Region keys follow upstream public hashtag derivation; private region keys, scoped outgoing messages and remote administration are not implemented. Private chat channels remain separate from transport regions. Debug logs record forwarding decisions, not confirmed RF transmission. Firmware compilation and on-air forwarding require validation.
+This regional example follows the [MeshMitte scope guide](https://msh3.de/wordpress/scopes-regions/); use regions appropriate to your location. Public uses the standard MeshCore key; hashtag PSKs are the first 16 bytes of SHA-256 of the exact name including #. A channel scope must appear in `regions`. YAML-fixed scopes take precedence over application scope selection; app-owned channels use the currently selected allowed scope or unscoped. Unknown scoped floods are not forwarded. Region allowlists are routing policy, not a confidentiality boundary.
 
+Forwarding limits and the airtime-budget factor (19, nominal 5% refill) reduce load but do not certify regulatory duty-cycle compliance. Monitor actual on-air usage, power and antenna gain. Avoid unnecessary wide-area test messages.
 
-### Repeater monitoring
+### TCP Companion
 
-Optional `sensor: - platform: meshcore` fields: `rx_packets`, `tx_packets`, `forward_allowed`, `forward_denied`, `tx_airtime`, `rx_airtime`, `noise_floor`, `neighbors`, `tx_duty_cycle`. Counters and airtime (seconds) since radio start; duty cycle percent over the previous approximately 60 seconds; neighbors counts up to 32 directly heard repeater identities seen in the last two hours. Forward counters are policy decisions, not completed retransmissions. Moderate flood loop checking mirrors upstream. The dispatcher airtime budget factor is 19 (nominal 5% token refill; not a regulatory compliance guarantee). Use a template switch with `id(mesh_hub).forwarding_enabled()` and `id(mesh_hub).set_forwarding_enabled(bool)` to suspend transit; local radio and adverts remain active, state resets at boot. Remote MeshCore administration is not implemented. New code requires device build and RF verification.
+```yaml
+meshcore:
+  # Add to your existing meshcore block:
+  tcp_companion:
+    allowed_client: !secret meshcore_tcp_client_ip
+    port: 5000
+    allow_channel_edits: true
+    persist_messages: false
+```
 
+Connect a supported MeshCore app using the ESP's LAN IPv4 address and TCP port 5000. The allowed client is the phone's source IPv4 as seen by the ESP, not the ESP address. Reserve that address and restrict the firewall to the intended client. During onboarding, confirm the exact YAML name, radio profile, power and GPS values (zero/disabled when unset); the Companion repeat flag is separate from the actual HA-controlled repeater. App provisioning cannot change the radio or identity.
 
-### Experimental remote read-only access
+**Security:** Native Companion TCP carries channel keys, chat and remote login passwords without transport encryption or cryptographic client authentication. The IPv4 allowlist is not a substitute for authentication. Never expose the port to the Internet, guest Wi-Fi or a shared/untrusted network; use a restrictive firewall and a trusted VPN for remote access. Enable only if needed. See [SECURITY.md](SECURITY.md).
 
-Set `remote_password: !secret meshcore_remote_password` in the repeater configuration to enable a single password-authenticated read-only session, expiring after 30 minutes of inactivity. Use a random 12–31 character printable ASCII password without spaces. Login timestamps are persisted; request timestamps checked during the session. Login/status/owner info use the upstream v1.17.1 wire format. Only unscoped requests are supported. No CLI, write access, reboot, or remote configuration. Status RX/TX counts are dispatcher counts, RX error count is not wired yet. Build and client interoperability remain untested. Do not publish credentials.
+- App slot 0 is reserved for Public; remaining YAML channels start at 1 in YAML order, regardless of Public's position in YAML. HA's implicit default remains the first YAML channel.
+- 16 total slots. YAML-owned slots cannot be overwritten or deleted by the app. App-owned slots can be created, edited and cleared if `allow_channel_edits` is true (default), and are stored in NVS. If a YAML slot later occupies a dynamic slot, YAML wins. Reordering YAML can change slot numbers; resync the app.
+- Contacts learned from valid adverts or entered by the app are limited to 32 and stored in NVS. Full contact tables reject new entries; remove unused contacts in the app.
+- Channel and direct chat each have bounded 16-entry RAM queues. With `persist_messages: true`, up to 16 unread entries combined are snapshotted in flash after a short delay. It is an offline inbox, not a full conversation archive. Power loss before a save, a disconnected socket after queueing, or full storage can lose messages. No remote CLI responses are persisted. Private messages and keys may reside unencrypted in device flash.
+- App scope selection only accepts configured region keys; the temporary override clears on disconnect, the default app scope lasts until restart. A fixed YAML channel scope cannot be overridden.
+- Outgoing login/status/CLI operations for discovered repeaters are experimental. Remote server logins to this device are separate, password-protected, one read-only session and expire after 30 minutes of inactivity. They support status, telemetry, neighbor list and owner info (unscoped only). Neither contact discovery nor TCP client permissions grant inbound RF admin rights.
+
+### Home Assistant
+
+```yaml
+sensor:
+  - platform: meshcore
+    meshcore_id: mesh_hub
+    rssi:
+      name: Mesh RSSI
+    snr:
+      name: Mesh SNR
+    rx_packets:
+      name: Mesh RX Packets
+    tx_packets:
+      name: Mesh TX Packets
+    forward_allowed:
+      name: Mesh Forward Allowed
+    forward_denied:
+      name: Mesh Forward Denied
+    tx_airtime:
+      name: Mesh TX Airtime
+    rx_airtime:
+      name: Mesh RX Airtime
+    tx_duty_cycle:
+      name: Mesh TX Duty Cycle
+    noise_floor:
+      name: Mesh Noise Floor
+    neighbors:
+      name: Mesh Neighbor Repeaters
+
+text_sensor:
+  - platform: meshcore
+    meshcore_id: mesh_hub
+    last_message:
+      name: Mesh Last Channel Message
+    neighbor_summary:
+      name: Mesh Direct Neighbors
+
+switch:
+  - platform: template
+    name: Mesh Forwarding
+    lambda: return id(mesh_hub).forwarding_enabled();
+    turn_on_action:
+      - lambda: id(mesh_hub).set_forwarding_enabled(true);
+    turn_off_action:
+      - lambda: id(mesh_hub).set_forwarding_enabled(false);
+
+button:
+  - platform: template
+    name: Mesh Advert
+    on_press:
+      - meshcore.send_self_advert:
+          id: mesh_hub
+  - platform: template
+    name: Mesh Hello
+    on_press:
+      - meshcore.send_text_message:
+          id: mesh_hub
+          channel: MyPrivateChannel
+          text: "Hello from ESPHome"
+```
+
+`battery_voltage` is also available with appropriate battery hardware. RSSI/SNR are from the last accepted channel message, not every transit packet. Counters are since radio start; Forward Allowed/Denied count policy decisions, not successful RF retransmissions. Airtime is in seconds, duty cycle is the previous roughly 60-second interval. Direct neighbors are up to 32 directly heard repeaters seen within two hours; the text summary is capped at 250 bytes, not a complete graph. Forwarding resets enabled on reboot; disabling it does not stop local chat or self-adverts.
+
+The `meshcore.send_text_message` action supports templatable text and channel; `meshcore.send_message` is a legacy alias. `on_message` exposes channel, payload, RSSI and SNR to automations. Avoid exposing private channel text in logs or Home Assistant to unintended users.
+
+### Sensor telemetry
+
+Existing ESPHome sensor IDs may be referenced:
+
+```yaml
+meshcore:
+  # Existing settings...
+  telemetry:
+    temperature: bme_temperature
+    humidity: bme_humidity
+    pressure: bme_pressure
+```
+
+CayenneLPP channel 1 contains available board voltage and MCU temperature. Channel 2 contains configured environmental values. Non-finite or unavailable readings are omitted. The TCP client and authenticated inbound remote RF session can request telemetry. No unauthenticated weather broadcast is performed by this feature. Use a private channel/automation if you want periodic weather messages.
+
+## Test and troubleshooting
+
+See [docs/TESTING.md](docs/TESTING.md) for the build matrix, hardware acceptance checklist and rollback procedure. Report the exact commit, board, ESPHome version, radio, and sanitized logs. Do not share channel keys, login passwords, private identity, or personal location. RadioLib's GODMODE warning is expected for the pinned library's internal API access.
+
+## License and credits
+
+This modified fork is based on [blackax1/esphome-meshcore](https://github.com/blackax1/esphome-meshcore). It retains the original [AGPL-3.0 license](LICENSE), upstream notices and vendored [orlp/ed25519](https://github.com/orlp/ed25519) sources (see `libs/ed25519/src/license.txt`). MeshCore and RadioLib are separate upstream projects; see their repositories and license files for their respective terms. This fork includes modifications dated November 2026. No warranty; verify the firmware and comply with local radio rules.

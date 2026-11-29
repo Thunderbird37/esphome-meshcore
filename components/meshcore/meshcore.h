@@ -43,6 +43,7 @@ class MeshCoreComponent;
 /// MeshCore::Mesh subclass. Surfaces interesting events to the owning
 /// ESPHome component and answers channel-hash lookups from the dispatcher.
 class EsphomeMesh : public mesh::Mesh {
+  friend class MeshCoreComponent;
  public:
   EsphomeMesh(MeshCoreComponent *owner, mesh::Radio &radio, mesh::MillisecondClock &ms,
               mesh::RNG &rng, mesh::RTCClock &rtc, mesh::PacketManager &mgr,
@@ -71,6 +72,9 @@ class EsphomeMesh : public mesh::Mesh {
 
  private:
   int searchPeersByHash(const uint8_t *hash) override;
+  void onAckRecv(mesh::Packet *packet, uint32_t ack_crc) override;
+  int peer_matches_[4]{};
+  int peer_match_count_{0};
   void getPeerSharedSecret(uint8_t *dest, int idx) override;
   void onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) override;
@@ -87,6 +91,8 @@ class EsphomeMesh : public mesh::Mesh {
 class MeshCoreTextSensor : public Component {
  public:
   void set_last_message(text_sensor::TextSensor *s) { this->last_message_ = s; }
+  void set_neighbor_summary(text_sensor::TextSensor *s) { neighbor_summary_ = s; }
+  void publish_neighbor_summary(const std::string &v) { if (neighbor_summary_) neighbor_summary_->publish_state(v); }
   void publish_last_message(const std::string &payload) {
     if (this->last_message_ != nullptr) {
       this->last_message_->publish_state(payload);
@@ -95,6 +101,7 @@ class MeshCoreTextSensor : public Component {
 
  protected:
   text_sensor::TextSensor *last_message_{nullptr};
+  text_sensor::TextSensor *neighbor_summary_{nullptr};
 };
 
 /// Bundle of optional numeric sensors exposed by the meshcore hub.
@@ -149,6 +156,7 @@ class MeshCoreSensorBundle : public Component {
 
 /// Hub component: owns the MeshCore stack on the device.
 class MeshCoreComponent : public Component {
+  friend class EsphomeMesh;
  public:
   void setup() override;
   void loop() override;
@@ -158,6 +166,14 @@ class MeshCoreComponent : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
+  void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
+  void set_tcp_channel_edits(bool enabled) { tcp_channel_edits_ = enabled; }
+  void set_tcp_persist_messages(bool enabled) { tcp_persist_messages_ = enabled; }
+  void set_telemetry_temperature(sensor::Sensor *s) { telemetry_temperature_ = s; }
+  void set_telemetry_humidity(sensor::Sensor *s) { telemetry_humidity_ = s; }
+  void set_telemetry_pressure(sensor::Sensor *s) { telemetry_pressure_ = s; }
+  void queue_tcp_chat(const std::string &channel, const std::string &payload, uint32_t timestamp, int8_t snr, uint8_t path);
+  void on_shutdown() override;
   void set_remote_password(const std::string &password) { remote_password_ = password; }
   const std::string &remote_password() const { return remote_password_; }
   bool accept_remote_login_timestamp(uint32_t ts);
@@ -168,10 +184,11 @@ class MeshCoreComponent : public Component {
   void set_repeater(bool repeater) { this->repeater_ = repeater; }
   void set_flood_limits(uint8_t all, uint8_t unscoped, uint8_t advert) { flood_max_ = all; flood_max_unscoped_ = unscoped; flood_max_advert_ = advert; }
   void add_region(const std::string &name);
+  void set_channel_scope(const std::string &channel, const std::string &scope);
   bool allow_forward(const mesh::Packet *packet);
   void set_forwarding_enabled(bool enabled) { forwarding_enabled_ = enabled; }
   bool forwarding_enabled() const { return repeater_ && forwarding_enabled_; }
-  void note_neighbor(const mesh::Identity &id);
+  void note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr);
   void publish_stats_();
   uint32_t forward_allowed() const { return forward_allowed_; }
   uint32_t forward_denied() const { return forward_denied_; }
@@ -207,7 +224,7 @@ class MeshCoreComponent : public Component {
   /// Send `text` on the channel matching `channel_name`. Returns false
   /// if the mesh isn't ready, the channel name is not in the configured
   /// list, or the underlying flood fails.
-  bool send_text_message(const std::string &channel_name, const std::string &text);
+  bool send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp = 0, const TransportKey *override_scope = nullptr);
 
   /// Adopt `mesh_timestamp` (UNIX epoch seconds, from a received packet)
   /// as our local RTC if it looks more accurate than what we have. The
@@ -229,15 +246,89 @@ class MeshCoreComponent : public Component {
   bool startup_pending_{false};
   bool load_or_create_identity_();
   void on_battery_sample_();
-  void send_self_advert_();
+  bool send_self_advert_(bool flood = true);
+  void tcp_loop_();
+  void tcp_close_client_();
+  void tcp_close_();
+  bool tcp_frame_(const uint8_t *data, size_t len);
+  void tcp_command_(const uint8_t *data, size_t len);
+  size_t tcp_slot_count_() const;
+  void tcp_load_channels_();
+  struct TcpContact {
+    uint8_t key[32]{};
+    uint8_t type{0}, flags{0}, path_len{0xff};
+    uint8_t path[MAX_PATH_SIZE]{};
+    char name[32]{};
+    uint32_t advert_ts{0}, lastmod{0};
+    int32_t lat{0}, lon{0};
+  };
+  std::vector<TcpContact> tcp_contacts_;
+  struct StoredContacts { uint32_t version, count; TcpContact contacts[32]; };
+  ESPPreferenceObject tcp_contacts_pref_;
+  bool tcp_contacts_dirty_{false};
+  uint32_t tcp_contacts_dirty_ms_{0};
+  void tcp_load_contacts_();
+  void tcp_save_contacts_();
+  void tcp_contacts_changed_();
+  int tcp_find_contact_(const uint8_t *key, size_t len) const;
+  void tcp_contact_frame_(uint8_t code, const TcpContact &contact);
+  void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon);
+  void tcp_peer_data_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t type, const uint8_t *data, size_t len);
+  bool tcp_peer_path_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len);
+  void tcp_ack_(mesh::Packet *packet, uint32_t ack);
+  void tcp_sent_(uint32_t tag, uint32_t timeout, bool flood);
+  void tcp_send_peer_packet_(mesh::Packet *packet, const TcpContact &contact);
+  struct PendingAck { uint32_t tag{0}, started{0}; };
+  PendingAck tcp_acks_[8]{};
+  uint8_t tcp_ack_next_{0};
+  struct PendingRemote { uint8_t key[32]{}; uint8_t command{0}; uint32_t tag{0}, started{0}; };
+  PendingRemote tcp_remote_{};
+  struct TcpDirect { uint8_t key[32]{}; uint8_t path{0xff}, type{0}; int8_t snr{0}; uint32_t timestamp{0}; std::string text; };
+  std::vector<TcpDirect> tcp_direct_inbox_;
+  void tcp_rebuild_channels_();
+  bool tcp_save_channel_(size_t slot, const std::string &name, const uint8_t *key);
+  size_t tcp_yaml_channels_{0};
+  bool tcp_channel_edits_{true};
+  struct StoredChannel { uint32_t version; char name[32]; uint8_t key[16]; };
+  StoredChannel tcp_dynamic_[16]{};
+  const ChannelDetails *tcp_channel_at_(size_t slot) const;
+  int tcp_slot_for_(const std::string &name) const;
+  std::string tcp_allowed_client_;
+  uint16_t tcp_port_{5000};
+  int tcp_server_{-1}, tcp_client_{-1};
+  bool tcp_started_{false};
+  uint8_t tcp_app_version_{3};
+  uint32_t tcp_retry_ms_{0}, tcp_last_io_{0}, tcp_last_send_{0};
+  std::vector<uint8_t> tcp_rx_, tcp_tx_;
+  struct TcpChat { uint8_t channel, path; int8_t snr; uint32_t timestamp; std::string text; };
+  std::vector<TcpChat> tcp_inbox_;
+  bool tcp_persist_messages_{false}, tcp_messages_dirty_{false};
+  uint32_t tcp_messages_dirty_ms_{0};
+  ESPPreferenceObject tcp_messages_pref_;
+  struct StoredMessage { uint8_t direct, channel, path, type; int8_t snr; uint8_t identity[32]; uint32_t timestamp; char text[161]; };
+  struct StoredMessages { uint32_t version, count; StoredMessage messages[16]; };
+  void tcp_messages_changed_();
+  void tcp_load_messages_();
+  void tcp_save_messages_();
+  void tcp_channel_fingerprint_(const ChannelDetails &ch, uint8_t *dest) const;
+  size_t make_telemetry_(uint8_t *out, size_t cap);
+  sensor::Sensor *telemetry_temperature_{nullptr}, *telemetry_humidity_{nullptr}, *telemetry_pressure_{nullptr};
 
    std::string node_name_{"esphome-mesh"};
    bool repeater_{false};
    uint8_t flood_max_{16}, flood_max_unscoped_{5}, flood_max_advert_{5};
    std::vector<TransportKey> region_keys_;
+   struct ChannelScope { std::string name; TransportKey key; };
+   std::vector<ChannelScope> channel_scopes_;
+   TransportKey tcp_scope_{};
+   TransportKey tcp_default_scope_{};
+   std::string tcp_default_scope_name_;
+   std::vector<std::string> region_names_;
+   bool tcp_unscoped_{false};
+   const TransportKey *tcp_effective_scope_() const;
    uint32_t forward_allowed_{0}, forward_denied_{0};
    bool forwarding_enabled_{true};
-   struct Neighbor { uint8_t key[32]; uint32_t seen; };
+   struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; };
    std::vector<Neighbor> neighbors_;
    uint32_t last_stats_ms_{0}, last_tx_airtime_{0}, stats_start_ms_{0};
    // How often a repeater re-broadcasts its self-advert. 0 = boot only.

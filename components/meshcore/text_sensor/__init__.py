@@ -23,6 +23,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(MeshCoreTextSensor),
         cv.GenerateID(CONF_MESHCORE_ID): cv.use_id(MeshCoreComponent),
         cv.Optional(CONF_LAST_MESSAGE): text_sensor.text_sensor_schema(),
+        cv.Optional("neighbor_summary"): text_sensor.text_sensor_schema(icon="mdi:access-point-network"),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -37,3 +38,6 @@ async def to_code(config):
     if last := config.get(CONF_LAST_MESSAGE):
         sens = await text_sensor.new_text_sensor(last)
         cg.add(var.set_last_message(sens))
+
+    if summary := config.get("neighbor_summary"):
+        cg.add(var.set_neighbor_summary(await text_sensor.new_text_sensor(summary)))

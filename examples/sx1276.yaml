@@ -1,0 +1,36 @@
+# Compile-only T-Beam style SX1276 example; verify the board and PMIC before flashing.
+esphome:
+  name: meshcore-sx1276-example
+esp32:
+  board: esp32dev
+  toolchain: platformio
+  framework:
+    type: arduino
+logger:
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+external_components:
+  - source:
+      type: local
+      path: ../components
+meshcore:
+  id: mesh_hub
+  radio: sx1276
+  sclk_pin: GPIO5
+  miso_pin: GPIO19
+  mosi_pin: GPIO27
+  cs_pin: GPIO18
+  reset_pin: GPIO23
+  dio0_pin: GPIO26
+  frequency: 869.618
+  bandwidth: 62.5
+  spreading_factor: 8
+  coding_rate: 8
+  tx_power: 2
+  node_name: ExampleSX1276
+  channels:
+    - name: Public

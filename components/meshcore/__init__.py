@@ -12,10 +12,14 @@ reuse MeshCore's helpers verbatim instead of re-implementing radio init.
 from pathlib import Path
 
 import re
+import ipaddress
+import hashlib
+import base64
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation, pins
+from esphome.components import sensor
 from esphome.core import CORE
 from esphome.const import (
     CONF_CS_PIN,
@@ -48,6 +52,39 @@ MeshCoreMessageTrigger = meshcore_ns.class_("MeshCoreMessageTrigger", automation
 
 CONF_RADIO = "radio"
 CONF_ROLE = "role"
+CONF_TCP_COMPANION = "tcp_companion"
+
+
+def _tcp_client_ip(value):
+    try:
+        addr = ipaddress.IPv4Address(cv.string_strict(value))
+    except ValueError as err:
+        raise cv.Invalid("Expected one IPv4 address, not a subnet") from err
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback or addr.is_link_local or str(addr) == "255.255.255.255":
+        raise cv.Invalid("Expected a unicast client IPv4 address")
+    return str(addr)
+
+
+def _validate_tcp(config):
+    if CONF_TCP_COMPANION in config:
+        if not 1 <= len(config[CONF_CHANNELS]) <= 16:
+            raise cv.Invalid("TCP companion requires 1–16 YAML channels")
+        for ch in config[CONF_CHANNELS]:
+            if len(base64.b64decode(ch[CONF_KEY])) != 16:
+                raise cv.Invalid("TCP companion supports 16-byte channel keys only")
+            if not 1 <= len(ch["name"].encode("utf-8")) <= 31:
+                raise cv.Invalid("TCP companion channel name must be 1–31 UTF-8 bytes")
+        if not 1 <= len(config[CONF_NODE_NAME].encode("utf-8")) <= 31:
+            raise cv.Invalid("TCP companion node name must be 1–31 UTF-8 bytes")
+        if len({ch["name"] for ch in config[CONF_CHANNELS]}) != len(config[CONF_CHANNELS]):
+            raise cv.Invalid("TCP companion requires unique channel names")
+        if len(config[CONF_CHANNELS]) == 16 and not any(ch["name"] == "Public" for ch in config[CONF_CHANNELS]):
+            raise cv.Invalid("TCP companion reserves slot 0 for Public; configure at most 15 non-Public channels")
+        for ch in config[CONF_CHANNELS]:
+            if ch["name"] == "Public" and base64.b64decode(ch[CONF_KEY]) != bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72"):
+                raise cv.Invalid("TCP companion Public slot requires the standard MeshCore Public key")
+    return config
+
 CONF_REMOTE_PASSWORD = "remote_password"
 
 
@@ -132,12 +169,12 @@ def _validate_channel_key(value):
         raw = base64.b64decode(padded, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise cv.Invalid(
-            f"channel key {s!r} is not valid base64 or hex: {exc}"
+            "channel key is not valid base64 or hex"
         ) from exc
     if len(raw) not in (16, 32):
         raise cv.Invalid(
             f"channel key must decode to 16 or 32 bytes (128- or 256-bit "
-            f"PSK); got {len(raw)} bytes from {s!r}"
+            f"PSK); got {len(raw)} bytes"
         )
     return base64.b64encode(raw).decode("ascii")
 
@@ -190,7 +227,27 @@ ROLES = {
 }
 
 
-CHANNEL_SCHEMA = cv.Schema(
+def _validate_channel(config):
+    name = config["name"]
+    if CONF_KEY not in config:
+        if name == "Public":
+            config[CONF_KEY] = "izOH6cXN6mrJ5e26oRXNcg=="
+        elif name.startswith("#") and len(name) > 1:
+            config[CONF_KEY] = base64.b64encode(hashlib.sha256(name.encode("utf-8")).digest()[:16]).decode("ascii")
+        else:
+            raise cv.Invalid("Private channels require an explicit key")
+    return config
+
+
+def _validate_channel_scopes(config):
+    regions = {r.lstrip("#") for r in config[CONF_REGIONS]}
+    for ch in config[CONF_CHANNELS]:
+        if "scope" in ch and ch["scope"].lstrip("#") not in regions:
+            raise cv.Invalid("Channel scope must be listed under regions")
+    return config
+
+
+CHANNEL_SCHEMA = cv.All(cv.Schema(
     {
         cv.Required("name"): cv.string_strict,
         # Channel PSK. Accept either base64 (matching upstream MeshCore
@@ -198,9 +255,10 @@ CHANNEL_SCHEMA = cv.Schema(
         # `openssl rand -hex 16`). Either form must decode to 16 or 32
         # bytes. Hex inputs are normalised to base64 here so the C++
         # side can stay base64-only.
-        cv.Required(CONF_KEY): _validate_channel_key,
+        cv.Optional(CONF_KEY): _validate_channel_key,
+        cv.Optional("scope"): _validate_region,
     }
-)
+), _validate_channel)
 
 # Nested owner.info schema.
 OWNER_INFO_SCHEMA = cv.Schema(
@@ -327,7 +385,18 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
+            cv.Optional(CONF_TCP_COMPANION): cv.Schema({
+                cv.Required("allowed_client"): _tcp_client_ip,
+                cv.Optional("port", default=5000): cv.int_range(min=1024, max=65535),
+                cv.Optional("allow_channel_edits", default=True): cv.boolean,
+                cv.Optional("persist_messages", default=False): cv.boolean,
+            }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
+            cv.Optional("telemetry"): cv.Schema({
+                cv.Optional("temperature"): cv.use_id(sensor.Sensor),
+                cv.Optional("humidity"): cv.use_id(sensor.Sensor),
+                cv.Optional("pressure"): cv.use_id(sensor.Sensor),
+            }),
             cv.Optional(CONF_FLOOD_MAX, default=16): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_UNSCOPED, default=5): cv.int_range(min=0, max=63),
             cv.Optional(CONF_FLOOD_MAX_ADVERT, default=5): cv.int_range(min=0, max=63),
@@ -356,6 +425,8 @@ CONFIG_SCHEMA = cv.All(
     ).extend(cv.COMPONENT_SCHEMA),
     _validate_framework,
     _validate_radio_pins,
+    _validate_tcp,
+    _validate_channel_scopes,
 )
 
 
@@ -365,6 +436,14 @@ async def to_code(config):
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
+    if tcp := config.get(CONF_TCP_COMPANION):
+        cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
+        cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
+        cg.add(var.set_tcp_persist_messages(tcp["persist_messages"]))
+    if telem := config.get("telemetry"):
+        for name in ("temperature", "humidity", "pressure"):
+            if name in telem:
+                cg.add(getattr(var, f"set_telemetry_{name}")(await cg.get_variable(telem[name])))
     if CONF_REMOTE_PASSWORD in config:
         cg.add(var.set_remote_password(config[CONF_REMOTE_PASSWORD]))
     cg.add(var.set_flood_limits(config[CONF_FLOOD_MAX], config[CONF_FLOOD_MAX_UNSCOPED], config[CONF_FLOOD_MAX_ADVERT]))
@@ -377,6 +456,8 @@ async def to_code(config):
 
     for channel in config[CONF_CHANNELS]:
         cg.add(var.add_channel(channel["name"], channel[CONF_KEY]))
+        if "scope" in channel:
+            cg.add(var.set_channel_scope(channel["name"], channel["scope"]))
 
     if CONF_GPS_LATITUDE in config and CONF_GPS_LONGITUDE in config:
         cg.add(var.set_gps_location(config[CONF_GPS_LATITUDE], config[CONF_GPS_LONGITUDE]))

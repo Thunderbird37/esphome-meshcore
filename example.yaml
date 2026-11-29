@@ -6,6 +6,7 @@ esphome:
 
 esp32:
   board: heltec_wifi_lora_32_V3
+  toolchain: platformio
   framework:
     type: arduino
 
@@ -36,8 +37,8 @@ meshcore:
   frequency: 869.618
   bandwidth: 62.5
   spreading_factor: 8
-  coding_rate: 5
-  tx_power: 22
+  coding_rate: 8
+  tx_power: 2
   tcxo_voltage: 1.6
   dio2_as_rf_switch: true
   rx_boosted_gain: true
