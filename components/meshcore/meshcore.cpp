@@ -4,6 +4,9 @@
 #include <base64.hpp>
 
 #include "esphome/core/log.h"
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
 
 #include <Utils.h>
 #include <helpers/AdvertDataHelpers.h>
@@ -39,6 +42,18 @@ static constexpr uint32_t MIN_MESH_TIME_BUMP_SEC = 60;
 // ---- MeshCoreComponent ----
 
 void MeshCoreComponent::setup() {
+  this->startup_ms_ = millis();
+#ifdef USE_WIFI
+  if (wifi::global_wifi_component != nullptr) {
+    this->startup_pending_ = true;
+    ESP_LOGI(TAG, "Waiting for WiFi/IP before radio initialization (timeout 120s)");
+    return;
+  }
+#endif
+  this->start_mesh_();
+}
+
+void MeshCoreComponent::start_mesh_() {
   ESP_LOGCONFIG(TAG, "Setting up MeshCore hub '%s'...", this->node_name_.c_str());
 
   this->board_.begin();
@@ -216,6 +231,17 @@ void MeshCoreComponent::setup() {
 }
 
 void MeshCoreComponent::loop() {
+  if (this->startup_pending_) {
+    bool connected = false;
+#ifdef USE_WIFI
+    connected = wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected();
+#endif
+    if (!connected && static_cast<uint32_t>(millis() - this->startup_ms_) < 120000U) return;
+    this->startup_pending_ = false;
+    ESP_LOGI(TAG, "Starting radio: %s", connected ? "WiFi connected" : "WiFi timeout; offline operation");
+    this->start_mesh_();
+    return;
+  }
   if (!this->ready_) {
     return;
   }
@@ -281,6 +307,10 @@ void MeshCoreComponent::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  Identity source: %s",
                 this->static_identity_hex_.empty() ? "NVS (auto)" : "YAML private_key");
+  if (this->startup_pending_) {
+    ESP_LOGCONFIG(TAG, "  Mesh startup pending: waiting for WiFi/IP");
+    return;
+  }
   ESP_LOGCONFIG(TAG, "  RTC time: %u (%s)",
                 (unsigned) this->rtc_clock_.getCurrentTime(),
                 this->mesh_time_synced_
@@ -347,8 +377,7 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
     return false;
   }
   this->mesh_->sendFlood(pkt);
-  // sendFlood copies the payload internally, so the packet can be freed.
-  this->packet_mgr_->free(pkt);
+  // Dispatcher owns the queued packet and releases it after transmission.
   ESP_LOGD(TAG, "send_text_message flooded on '%s': %s", channel->name, text.c_str());
   return true;
 }
@@ -415,7 +444,7 @@ void MeshCoreComponent::send_self_advert_() {
     return;
   }
   this->mesh_->sendFlood(pkt);
-  this->packet_mgr_->free(pkt);
+  // Dispatcher owns the queued packet and releases it after transmission.
   this->last_advert_ms_ = millis();
   this->advert_retry_after_ms_ = 0;
   ESP_LOGD(TAG, "self-advert sent: '%s' type=%d (%u bytes)", this->node_name_.c_str(), adv_type, (unsigned) len);
