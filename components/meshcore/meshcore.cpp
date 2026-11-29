@@ -261,6 +261,7 @@ void MeshCoreComponent::loop() {
   if (tcp_messages_dirty_ && millis() - tcp_messages_dirty_ms_ >= 5000U) tcp_save_messages_();
 
   const uint32_t now = millis();
+  if (discovery_active_ && now - discovery_started_ms_ >= 60000U) { discovery_active_ = false; publish_discovery_(); }
   if (now - last_stats_ms_ >= 60000U) publish_stats_();
   if (now - this->last_battery_pub_ms_ > 60000U) {
     this->last_battery_pub_ms_ = now;
@@ -431,6 +432,7 @@ void MeshCoreComponent::tcp_close_client_() {
   if (tcp_client_ >= 0) lwip_close(tcp_client_);
   tcp_client_ = -1;
   tcp_started_ = false;
+  discovery_from_app_ = false;
   tcp_app_version_ = 3;
   memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key));
   tcp_unscoped_ = false;
@@ -1242,6 +1244,11 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (tcp_default_scope_name_.empty()) tcp_frame_(out, 1);
       else { memcpy(out + 1, tcp_default_scope_name_.data(), tcp_default_scope_name_.size()); memcpy(out + 32, tcp_default_scope_.key, 16); tcp_frame_(out, 48); }
       break;
+    case 55: { // CMD_SEND_CONTROL_DATA: allow only standard local node discovery.
+      if ((len != 7 && len != 11) || (data[1] != 0x80 && data[1] != 0x81) || !data[2]) { err(6); break; }
+      if (start_discovery_(data + 1, len - 1, true)) ok(); else err(4);
+      break;
+    }
     case 56: {
       if (len != 2) { err(6); break; }
       out[0] = 24; out[1] = data[1];
@@ -1415,6 +1422,127 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
     owner_->tcp_note_contact_(id, parser.getType(), name, timestamp,
        parser.hasLatLon() ? parser.getIntLat() : 0, parser.hasLatLon() ? parser.getIntLon() : 0);
   if (parser.isValid() && parser.getType() == ADV_TYPE_REPEATER && packet->getPathHashCount() == 0 && !(packet->hasTransportCodes() && packet->transport_codes[0] == 0 && packet->transport_codes[1] == 0)) this->owner_->note_neighbor(id, name, _radio->getLastRSSI(), _radio->getLastSNR());
+}
+
+void EsphomeMesh::onControlDataRecv(mesh::Packet *packet) {
+  owner_->receive_control_(packet);
+}
+
+bool MeshCoreComponent::discover_repeaters() {
+  uint8_t req[10]{0x80, static_cast<uint8_t>(1U << ADV_TYPE_REPEATER)};
+  if (!ready_ || !mesh_) return false;
+  rng_.random(req + 2, 4);
+  return start_discovery_(req, sizeof(req), false);
+}
+
+bool MeshCoreComponent::start_discovery_(const uint8_t *payload, size_t len, bool from_app) {
+  if (!ready_ || !mesh_ || (len != 6 && len != 10) ||
+      (payload[0] != 0x80 && payload[0] != 0x81) || !payload[1]) return false;
+  uint32_t now = millis();
+  if (discovery_started_ && now - discovery_started_ms_ < 60000U) {
+    ESP_LOGW(TAG, "Discovery busy: only one scan per minute");
+    return false;
+  }
+  auto *pkt = mesh_->createControlData(payload, len);
+  if (!pkt) return false;
+  memcpy(&discovery_tag_, payload + 2, 4);
+  discovery_filter_ = payload[1];
+  discovery_started_ms_ = now;
+  discovery_started_ = discovery_active_ = true;
+  discovery_from_app_ = from_app;
+  discovery_results_.clear();
+  mesh_->sendZeroHop(pkt);
+  ESP_LOGI(TAG, "Zero-hop discovery queued (filter 0x%02x, 60 s window)", discovery_filter_);
+  publish_discovery_();
+  return true;
+}
+
+void MeshCoreComponent::publish_discovery_() {
+  if (sensors_) sensors_->publish_discovery_results(discovery_results_.size());
+  if (!last_message_sensor_) return;
+  std::string summary = discovery_active_ ? "Scanning: " : discovery_started_ ? "Finished: " : "Not scanned: ";
+  summary += std::to_string(discovery_results_.size()) + " replies";
+  for (const auto &r : discovery_results_) {
+    char key[17]{};
+    for (size_t i = 0; i < 8; ++i) snprintf(key + i * 2, 3, "%02x", r.key[i]);
+    char item[100];
+    snprintf(item, sizeof(item), "; %s %d dBm SNR local %.1f/remote %.1f dB", key, r.rssi, r.local_snr / 4.0f, r.remote_snr / 4.0f);
+    if (summary.size() + strlen(item) > 250) break;
+    summary += item;
+  }
+  last_message_sensor_->publish_discovery_summary(summary);
+}
+
+void MeshCoreComponent::receive_control_(mesh::Packet *packet) {
+  // MeshCore v1.17.1 control discovery is zero-hop and unauthenticated.
+  if (!packet || !packet->isRouteDirect() || packet->getPathHashCount() != 0 ||
+      packet->hasTransportCodes() || packet->payload_len < 6) return;
+  const uint8_t *data = packet->payload;
+  const uint8_t kind = data[0] & 0xf0;
+  const size_t len = packet->payload_len;
+  const uint32_t now = millis();
+  if (kind == 0x80) {
+    if ((len != 6 && len != 10) || (data[0] != 0x80 && data[0] != 0x81) ||
+        !forwarding_enabled() || !(data[1] & (1U << ADV_TYPE_REPEATER))) return;
+    uint32_t since = 0;
+    if (len == 10) memcpy(&since, data + 6, 4);
+    // No persisted discovery modification timestamp is available; answer unfiltered scans only.
+    if (since != 0 || (discovery_replied_ && now - discovery_reply_ms_ < 30000U)) return;
+    uint8_t reply[6 + PUB_KEY_SIZE]{};
+    reply[0] = 0x90 | ADV_TYPE_REPEATER;
+    reply[1] = static_cast<uint8_t>(packet->_snr);
+    memcpy(reply + 2, data + 2, 4);
+    memcpy(reply + 6, mesh_->self_id.pub_key, PUB_KEY_SIZE);
+    auto *resp = mesh_->createControlData(reply, (data[0] & 1) ? 14 : sizeof(reply));
+    if (!resp) return;
+    uint32_t random_delay = 0;
+    rng_.random(reinterpret_cast<uint8_t *>(&random_delay), 4);
+    mesh_->sendZeroHop(resp, 500U + random_delay % 4500U);
+    discovery_replied_ = true; discovery_reply_ms_ = now;
+    ESP_LOGD(TAG, "Discovery response queued (zero-hop)");
+    return;
+  }
+  if (kind != 0x90 || (len != 14 && len != 6 + PUB_KEY_SIZE) ||
+      !discovery_active_ || now - discovery_started_ms_ >= 60000U) return;
+  const uint8_t type = data[0] & 0x0f;
+  if (type > 7 || !(discovery_filter_ & (1U << type))) return;
+  uint32_t tag; memcpy(&tag, data + 2, 4);
+  if (tag != discovery_tag_ || memcmp(data + 6, mesh_->self_id.pub_key, len - 6) == 0) return;
+  const uint8_t key_len = len - 6;
+  const int16_t rssi = static_cast<int16_t>(radio_wrapper_->getLastRSSI());
+  const int8_t local_snr = packet->_snr, remote_snr = static_cast<int8_t>(data[1]);
+  bool duplicate = false;
+  for (auto &r : discovery_results_) {
+    if (r.key_len == key_len && memcmp(r.key, data + 6, key_len) == 0) {
+      duplicate = true; break;
+    }
+  }
+  if (duplicate || discovery_results_.size() >= 32) return;
+  DiscoveryResult result{};
+  memcpy(result.key, data + 6, key_len);
+  result.key_len = key_len; result.type = type; result.rssi = rssi;
+  result.local_snr = local_snr; result.remote_snr = remote_snr;
+  discovery_results_.push_back(result);
+  ESP_LOGI(TAG, "Discovery reply %02x%02x%02x%02x type=%u RSSI=%d dBm SNR local=%.1f remote=%.1f dB (unverified)",
+      result.key[0], result.key[1], result.key[2], result.key[3], type, rssi, local_snr / 4.0f, remote_snr / 4.0f);
+  // Only full repeater identities enter the neighbor observation table.
+  // Discovery does not authorize RF admin or create trusted contacts.
+  if (type == ADV_TYPE_REPEATER && key_len == PUB_KEY_SIZE) {
+    mesh::Identity id(data + 6);
+    const int idx = tcp_find_contact_(data + 6, PUB_KEY_SIZE);
+    const char *name = idx >= 0 ? tcp_contacts_[idx].name : "";
+    note_neighbor(id, name, rssi, local_snr / 4.0f, true);
+  }
+  if (discovery_from_app_ && tcp_started_) {
+    uint8_t out[4 + 6 + PUB_KEY_SIZE]{};
+    out[0] = 0x8e;
+    out[1] = static_cast<uint8_t>(local_snr);
+    out[2] = static_cast<uint8_t>(static_cast<int8_t>(std::max<int16_t>(-128, std::min<int16_t>(127, rssi))));
+    out[3] = static_cast<uint8_t>(packet->path_len);
+    memcpy(out + 4, data, len);
+    tcp_frame_(out, 4 + len);
+  }
+  publish_discovery_();
 }
 
 void EsphomeMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret,
@@ -1641,14 +1769,20 @@ void MeshCoreComponent::add_region(const std::string &name) {
   region_names_.push_back(canonical);
 }
 
-void MeshCoreComponent::note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr) {
+void MeshCoreComponent::note_neighbor(const mesh::Identity &id, const char *name, float rssi, float snr, bool from_discovery) {
   const uint32_t now = millis();
   for (auto &n : neighbors_) {
-    if (memcmp(n.key, id.pub_key, sizeof(n.key)) == 0) { n.seen = now; n.rssi = static_cast<int16_t>(rssi); n.snr = static_cast<int8_t>(snr * 4); return; }
+    if (memcmp(n.key, id.pub_key, sizeof(n.key)) == 0) {
+      n.seen = now; n.rssi = static_cast<int16_t>(rssi); n.snr = static_cast<int8_t>(snr * 4);
+      n.discovery_only = from_discovery;
+      if (!from_discovery && strlen(name) <= 31 && valid_chat_text(name)) { memset(n.name, 0, sizeof(n.name)); memcpy(n.name, name, strlen(name)); }
+      return;
+    }
   }
   Neighbor n{};
   memcpy(n.key, id.pub_key, sizeof(n.key));
   n.seen = now;
+  n.discovery_only = from_discovery;
   if (strlen(name) <= 31 && valid_chat_text(name)) memcpy(n.name, name, strlen(name));
   n.rssi = static_cast<int16_t>(rssi); n.snr = static_cast<int8_t>(snr * 4);
   if (neighbors_.size() < 32) neighbors_.push_back(n);
@@ -1674,7 +1808,7 @@ void MeshCoreComponent::publish_stats_() {
     for (const auto &n : neighbors_) {
       const uint32_t age_min = (now - n.seen) / 60000U;
       char item[100];
-      snprintf(item, sizeof(item), "%s%s [%02x%02x] %d dBm, %uh %02um ago", summary.empty() ? "" : "; ", n.name, n.key[0], n.key[1], n.rssi, (unsigned) (age_min / 60U), (unsigned) (age_min % 60U));
+      snprintf(item, sizeof(item), "%s%s [%02x%02x] %d dBm, %uh %02um ago%s", summary.empty() ? "" : "; ", n.name[0] ? n.name : "Unknown", n.key[0], n.key[1], n.rssi, (unsigned) (age_min / 60U), (unsigned) (age_min % 60U), n.discovery_only ? " (unverified scan)" : "");
       if (summary.size() + strlen(item) > 250) break;
       summary += item;
     }
