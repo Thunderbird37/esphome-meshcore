@@ -479,3 +479,19 @@ This component is licensed under the AGPLv3. It embeds the upstream MeshCore lib
 ## Waveshare Core1262-868M external RF switch
 
 The fork supports separate external RF switch pins via RadioLib `setRfSwitchPins`. Configure both pins and disable DIO2 switching. `rf_switch_inverted: true` swaps the RX/TX pin assignments (RXEN low/TXEN high in receive); both pins are low in idle. Waveshare regional documentation disagrees on polarity, so verify your hardware revision before transmitting. The inverted receive setting worked in a native ESPHome receive test; this MeshCore implementation and transmit path are not yet hardware-tested. Start at low output power with a suitable antenna connected. Remove any duplicate GPIO switches and native `sx126x`/`spi` declarations for this radio.
+
+
+### Repeater forwarding policy (fork)
+
+```yaml
+meshcore:
+  # Keep existing radio settings.
+  role: repeater
+  advert_interval: 30min
+  flood_max: 16
+  flood_max_unscoped: 5
+  flood_max_advert: 5
+  regions: []
+````
+
+Limits are 0–63 hops; zero disables the corresponding flood class. Direct routing is unchanged. Public region names can be listed with or without the leading #; unknown scoped floods are not forwarded. An empty list permits no scoped floods. Region keys follow upstream public hashtag derivation; private region keys, scoped outgoing messages and remote administration are not implemented. Private chat channels remain separate from transport regions. Debug logs record forwarding decisions, not confirmed RF transmission. Firmware compilation and on-air forwarding require validation.
