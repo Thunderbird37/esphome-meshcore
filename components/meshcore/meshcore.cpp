@@ -220,7 +220,7 @@ void MeshCoreComponent::start_mesh_() {
   this->pending_channels_.clear();
   this->pending_channels_.shrink_to_fit();
   tcp_yaml_channels_ = channels_.size();
-  if (!tcp_allowed_client_.empty()) tcp_load_channels_();
+  if (!tcp_allowed_client_.empty()) { tcp_load_channels_(); tcp_load_contacts_(); }
 
   if (remote_enabled()) {
     remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + node_name_));
@@ -263,6 +263,7 @@ void MeshCoreComponent::loop() {
   this->mesh_->loop();
   this->rtc_clock_.tick();
   this->tcp_loop_();
+  if (tcp_contacts_dirty_ && millis() - tcp_contacts_dirty_ms_ >= 5000U) tcp_save_contacts_();
 
   const uint32_t now = millis();
   if (now - last_stats_ms_ >= 60000U) publish_stats_();
@@ -446,11 +447,11 @@ void MeshCoreComponent::tcp_close_() {
   tcp_server_ = -1;
 }
 
-void MeshCoreComponent::on_shutdown() { tcp_close_(); }
+void MeshCoreComponent::on_shutdown() { if (tcp_contacts_dirty_) tcp_save_contacts_(); tcp_close_(); }
 
 bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
   if (tcp_client_ < 0 || !len || len > 176) return false;
-  if (tcp_tx_.size() + len + 3 > 2048) { tcp_close_client_(); return false; }
+  if (tcp_tx_.size() + len + 3 > 8192) { tcp_close_client_(); return false; }
   tcp_tx_.push_back('>');
   tcp_tx_.push_back(static_cast<uint8_t>(len));
   tcp_tx_.push_back(static_cast<uint8_t>(len >> 8));
@@ -622,6 +623,169 @@ void MeshCoreComponent::tcp_loop_() {
   }
 }
 
+
+void MeshCoreComponent::tcp_load_contacts_() {
+  tcp_contacts_pref_ = global_preferences->make_preference<StoredContacts>(fnv1_hash("meshcore.tcp.contacts.v1." + node_name_));
+  std::unique_ptr<StoredContacts> rec(new StoredContacts{});
+  if (!tcp_contacts_pref_.load(rec.get()) || rec->version != 1 || rec->count > 32) return;
+  for (size_t i = 0; i < rec->count; ++i) {
+    const auto &ct = rec->contacts[i];
+    if (ct.type < 1 || ct.type > 4 || !memchr(ct.name, 0, sizeof(ct.name)) || !valid_chat_text(ct.name)) continue;
+    if (ct.path_len != 0xff && !mesh::Packet::isValidPathLen(ct.path_len)) continue;
+    if (tcp_find_contact_(ct.key, 32) < 0) tcp_contacts_.push_back(ct);
+  }
+}
+
+void MeshCoreComponent::tcp_contacts_changed_() {
+  if (!tcp_contacts_dirty_) tcp_contacts_dirty_ms_ = millis();
+  tcp_contacts_dirty_ = true;
+}
+
+void MeshCoreComponent::tcp_save_contacts_() {
+  if (tcp_allowed_client_.empty()) return;
+  std::unique_ptr<StoredContacts> rec(new StoredContacts{});
+  rec->version = 1; rec->count = tcp_contacts_.size();
+  for (size_t i = 0; i < rec->count; ++i) rec->contacts[i] = tcp_contacts_[i];
+  if (!tcp_contacts_pref_.save(rec.get()) || !global_preferences->sync())
+    ESP_LOGW(TAG, "Contact persistence failed");
+  tcp_contacts_dirty_ = false;
+}
+
+int MeshCoreComponent::tcp_find_contact_(const uint8_t *key, size_t len) const {
+  int found = -1;
+  for (size_t i = 0; i < tcp_contacts_.size(); ++i) {
+    if (memcmp(tcp_contacts_[i].key, key, len) != 0) continue;
+    if (found >= 0) return -1; // reject ambiguous prefixes
+    found = static_cast<int>(i);
+  }
+  return found;
+}
+
+void MeshCoreComponent::tcp_contact_frame_(uint8_t code, const TcpContact &ct) {
+  uint8_t out[36 + MAX_PATH_SIZE + 48]{};
+  out[0] = code; memcpy(out + 1, ct.key, 32);
+  out[33] = ct.type; out[34] = ct.flags; out[35] = ct.path_len;
+  memcpy(out + 36, ct.path, MAX_PATH_SIZE);
+  size_t p = 36 + MAX_PATH_SIZE;
+  memcpy(out + p, ct.name, 32); p += 32;
+  memcpy(out + p, &ct.advert_ts, 4); p += 4;
+  memcpy(out + p, &ct.lat, 4); p += 4;
+  memcpy(out + p, &ct.lon, 4); p += 4;
+  memcpy(out + p, &ct.lastmod, 4); p += 4;
+  tcp_frame_(out, p);
+}
+
+void MeshCoreComponent::tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon) {
+  if (tcp_allowed_client_.empty() || type < 1 || type > 4) return;
+  size_t n = strlen(name);
+  if (!n || n > 31 || !valid_chat_text(name)) return;
+  int idx = tcp_find_contact_(id.pub_key, 32);
+  bool fresh = idx < 0;
+  if (fresh) {
+    if (tcp_contacts_.size() >= 32) return;
+    tcp_contacts_.emplace_back(); idx = tcp_contacts_.size() - 1;
+    memcpy(tcp_contacts_[idx].key, id.pub_key, 32);
+  }
+  auto &ct = tcp_contacts_[idx];
+  if (!fresh && ts <= ct.advert_ts) return;
+  ct.type = type; ct.advert_ts = ts; ct.lat = lat; ct.lon = lon;
+  memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name, n);
+  ct.lastmod = rtc_clock_.getCurrentTimeUnique();
+  tcp_contacts_changed_();
+  if (tcp_started_) tcp_contact_frame_(0x8a, ct);
+}
+
+void MeshCoreComponent::tcp_sent_(uint32_t tag, uint32_t timeout, bool flood) {
+  uint8_t out[10]{6, static_cast<uint8_t>(flood)};
+  memcpy(out + 2, &tag, 4); memcpy(out + 6, &timeout, 4); tcp_frame_(out, sizeof(out));
+}
+
+void MeshCoreComponent::tcp_send_peer_packet_(mesh::Packet *packet, const TcpContact &ct) {
+  if (ct.path_len != 0xff) mesh_->sendDirect(packet, const_cast<uint8_t *>(ct.path), ct.path_len);
+  else if (!tcp_scope_.isNull()) {
+    uint16_t codes[2]{tcp_scope_.calcTransportCode(packet), 0};
+    mesh_->sendFlood(packet, codes);
+  } else mesh_->sendFlood(packet);
+}
+
+void MeshCoreComponent::tcp_ack_(mesh::Packet *packet, uint32_t ack) {
+  if (!ack) return;
+  for (auto &pending : tcp_acks_) {
+    if (pending.tag != ack || millis() - pending.started > 120000U) continue;
+    uint8_t out[9]{0x82};
+    uint32_t elapsed = millis() - pending.started;
+    memcpy(out + 1, &ack, 4); memcpy(out + 5, &elapsed, 4);
+    tcp_frame_(out, sizeof(out)); pending.tag = 0; packet->markDoNotRetransmit(); break;
+  }
+}
+
+bool MeshCoreComponent::tcp_peer_path_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len) {
+  if (index < 0 || static_cast<size_t>(index) >= tcp_contacts_.size()) return false;
+  auto &ct = tcp_contacts_[index];
+  ct.path_len = mesh::Packet::copyPath(ct.path, path, path_len);
+  ct.lastmod = rtc_clock_.getCurrentTimeUnique(); tcp_contacts_changed_();
+  uint8_t out[33]{0x81}; memcpy(out + 1, ct.key, 32); tcp_frame_(out, sizeof(out));
+  if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) {
+    uint32_t ack; memcpy(&ack, extra, 4); tcp_ack_(packet, ack);
+  } else if (extra_type == PAYLOAD_TYPE_RESPONSE)
+    tcp_peer_data_(packet, index, secret, PAYLOAD_TYPE_RESPONSE, extra, extra_len);
+  return true;
+}
+
+void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t type, const uint8_t *data, size_t len) {
+  if (index < 0 || static_cast<size_t>(index) >= tcp_contacts_.size() || len < 5) return;
+  auto &ct = tcp_contacts_[index];
+  uint32_t ts; memcpy(&ts, data, 4);
+  if (type == PAYLOAD_TYPE_RESPONSE && tcp_remote_.command && millis() - tcp_remote_.started < 120000U &&
+      memcmp(tcp_remote_.key, ct.key, 32) == 0) {
+    uint8_t out[176]{}; memcpy(out + 2, ct.key, 6);
+    if (tcp_remote_.command == 26) {
+      if (len >= 13 && data[4] == 0) {
+        out[0] = 0x85; out[1] = data[6]; memcpy(out + 8, &ts, 4); out[12] = data[7]; out[13] = data[12];
+        tcp_frame_(out, 14);
+      } else if (len >= 6 && data[4] == 'O' && data[5] == 'K') {
+        out[0] = 0x85; tcp_frame_(out, 8);
+      } else { out[0] = 0x86; tcp_frame_(out, 8); }
+    } else if (tcp_remote_.command == 27 && ts == tcp_remote_.tag) {
+      out[0] = 0x87; size_t n = std::min<size_t>(len - 4, sizeof(out) - 8);
+      memcpy(out + 8, data + 4, n); tcp_frame_(out, n + 8);
+    } else return;
+    tcp_remote_.command = 0; return;
+  }
+  if (type != PAYLOAD_TYPE_TXT_MSG) return;
+  uint8_t flags = data[4] >> 2;
+  if (flags != TXT_TYPE_PLAIN && flags != TXT_TYPE_CLI_DATA) return;
+  size_t n = strnlen(reinterpret_cast<const char *>(data + 5), len - 5);
+  std::string msg(reinterpret_cast<const char *>(data + 5), n);
+  if (msg.empty() || n > 158 || !valid_chat_text(msg)) return;
+  if (tcp_direct_inbox_.size() >= 16) tcp_direct_inbox_.erase(tcp_direct_inbox_.begin());
+  TcpDirect incoming{}; memcpy(incoming.key, ct.key, 6);
+  incoming.path = packet->isRouteFlood() ? packet->path_len : 0xff; incoming.type = flags;
+  incoming.snr = static_cast<int8_t>(packet->getSNR() * 4); incoming.timestamp = ts; incoming.text = msg;
+  tcp_direct_inbox_.push_back(std::move(incoming));
+  if (tcp_started_) { uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
+  if (flags != TXT_TYPE_PLAIN) return;
+  uint8_t ack[6]{};
+  mesh::Utils::sha256(ack, 4, data, 5 + n, ct.key, PUB_KEY_SIZE);
+  if (5 + n + 1 < len) ack[4] = data[5 + n + 1];
+  rng_.random(ack + 5, 1);
+  mesh::Identity peer(ct.key);
+  const TransportKey *scope = nullptr;
+  if (packet->hasTransportCodes()) {
+    for (const auto &key : region_keys_) if (key.calcTransportCode(packet) == packet->transport_codes[0]) { scope = &key; break; }
+    if (!scope) return; // never leak scoped reply to unscoped flood
+  }
+  mesh::Packet *reply = packet->isRouteFlood()
+      ? mesh_->createPathReturn(peer, secret, packet->path, packet->path_len, PAYLOAD_TYPE_ACK, ack, sizeof(ack))
+      : mesh_->createAck(ack, sizeof(ack));
+  if (!reply) return;
+  if (!packet->isRouteFlood() && ct.path_len != 0xff)
+    mesh_->sendDirect(reply, ct.path, ct.path_len, 200);
+  else if (scope) { uint16_t codes[2]{scope->calcTransportCode(reply), 0}; mesh_->sendFlood(reply, codes, 200); }
+  else mesh_->sendFlood(reply, 200);
+}
+
+
 void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   uint8_t out[176]{};
   ESP_LOGD(TAG, "TCP companion command: 0x%02x (%u bytes)", (unsigned) data[0], (unsigned) len);
@@ -634,7 +798,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   if (data[0] == 22 && len >= 2) {
     tcp_app_version_ = data[1];
     out[0] = 13; out[1] = 3; // intentionally limited protocol feature set
-    out[2] = 0; out[3] = tcp_slot_count_(); // include empty slots and reserved Public slot
+    out[2] = 16; out[3] = tcp_slot_count_(); // include empty slots and reserved Public slot
     memcpy(out + 8, "29 Nov 2026", 11);
     memcpy(out + 20, "ESPHome MeshCore", 16);
     memcpy(out + 60, "TCP experimental", 16);
@@ -652,7 +816,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       put32(36, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lat_ * 1000000.0))));
       put32(40, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lng_ * 1000000.0))));
     }
-    out[47] = 1; // manual contacts
+    out[47] = 0; // automatically learn signed advertisements
     put32(48, static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f));
     put32(52, static_cast<uint32_t>(LORA_BW * 1000 + 0.5f));
     out[56] = LORA_SF; out[57] = LORA_CR;
@@ -663,12 +827,110 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   }
   if (!tcp_started_) { err(4); return; }
   switch (data[0]) {
-    case 4: // no contact database in this implementation
-      out[0] = 2;
-      tcp_frame_(out, 5);
-      out[0] = 4;
-      tcp_frame_(out, 5);
+    case 4: {
+      uint32_t since = 0, latest = 0;
+      if (len >= 5) memcpy(&since, data + 1, 4);
+      out[0] = 2; put32(1, tcp_contacts_.size());
+      if (!tcp_frame_(out, 5)) break;
+      for (const auto &contact : tcp_contacts_) {
+        latest = std::max(latest, contact.lastmod);
+        if (contact.lastmod >= since) tcp_contact_frame_(3, contact);
+      }
+      out[0] = 4; put32(1, latest); tcp_frame_(out, 5);
       break;
+    }
+    case 9: { // add/update a contact using the standard companion layout
+      constexpr size_t base = 36 + MAX_PATH_SIZE;
+      if (len < base + 36 || len > base + 48 || mesh_->self_id.matches(data + 1)) { err(6); break; }
+      uint8_t type = data[33], pathlen = data[35];
+      if (type < 1 || type > 4 || (pathlen != 0xff && !mesh::Packet::isValidPathLen(pathlen))) { err(6); break; }
+      const size_t name_len = strnlen(reinterpret_cast<const char *>(data + base), 32);
+      std::string name(reinterpret_cast<const char *>(data + base), name_len);
+      if (name_len > 31 || !valid_chat_text(name)) { err(6); break; }
+      int idx = tcp_find_contact_(data + 1, 32);
+      if (idx < 0) {
+        if (tcp_contacts_.size() >= 32) { err(3); break; }
+        tcp_contacts_.emplace_back(); idx = tcp_contacts_.size() - 1;
+      }
+      auto &ct = tcp_contacts_[idx];
+      memcpy(ct.key, data + 1, 32); ct.type = type; ct.flags = data[34]; ct.path_len = pathlen;
+      memset(ct.path, 0, sizeof(ct.path));
+      if (pathlen != 0xff) mesh::Packet::copyPath(ct.path, data + 36, pathlen);
+      memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name.data(), name.size());
+      memcpy(&ct.advert_ts, data + base + 32, 4);
+      if (len >= base + 44) { memcpy(&ct.lat, data + base + 36, 4); memcpy(&ct.lon, data + base + 40, 4); }
+      ct.lastmod = rtc_clock_.getCurrentTimeUnique(); tcp_contacts_changed_(); ok(); break;
+    }
+    case 13: case 15: case 30: {
+      if (len != 33) { err(6); break; }
+      int idx = tcp_find_contact_(data + 1, 32);
+      if (idx < 0) { err(2); break; }
+      if (data[0] == 30) { tcp_contact_frame_(3, tcp_contacts_[idx]); break; }
+      if (data[0] == 13) { tcp_contacts_[idx].path_len = 0xff; tcp_contacts_[idx].lastmod = rtc_clock_.getCurrentTimeUnique(); }
+      else tcp_contacts_.erase(tcp_contacts_.begin() + idx);
+      tcp_contacts_changed_(); ok(); break;
+    }
+    case 2: {
+      if (len < 14 || len > 173 || (data[1] != TXT_TYPE_PLAIN && data[1] != TXT_TYPE_CLI_DATA)) { err(6); break; }
+      int idx = tcp_find_contact_(data + 7, 6);
+      if (idx < 0) { err(2); break; }
+      const auto &ct = tcp_contacts_[idx];
+      // CLI commands are sent only to explicitly selected repeater contacts.
+      if (data[1] == TXT_TYPE_CLI_DATA && ct.type != ADV_TYPE_REPEATER) { err(6); break; }
+      std::string msg(reinterpret_cast<const char *>(data + 13), len - 13);
+      if (msg.empty() || !valid_chat_text(msg) || msg.size() > 158) { err(6); break; }
+      uint32_t now = millis();
+      if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
+      uint32_t ts; memcpy(&ts, data + 3, 4);
+      if (data[1] == TXT_TYPE_CLI_DATA || !ts) ts = rtc_clock_.getCurrentTimeUnique();
+      uint8_t payload[165]{};
+      memcpy(payload, &ts, 4); payload[4] = (data[2] & 3) | (data[1] << 2);
+      memcpy(payload + 5, msg.data(), msg.size());
+      size_t n = 5 + msg.size();
+      uint32_t tag = 0;
+      if (data[1] == TXT_TYPE_PLAIN) {
+        mesh::Utils::sha256(reinterpret_cast<uint8_t *>(&tag), 4, payload, n, mesh_->self_id.pub_key, PUB_KEY_SIZE);
+        if (data[2] > 3) { payload[n++] = 0; payload[n++] = data[2]; }
+      }
+      mesh::Identity peer(ct.key); uint8_t secret[32]; mesh_->self_id.calcSharedSecret(secret, peer);
+      auto *pkt = mesh_->createDatagram(PAYLOAD_TYPE_TXT_MSG, peer, secret, payload, n);
+      memset(secret, 0, sizeof(secret));
+      if (!pkt) { err(3); break; }
+      if (tag) { tcp_acks_[tcp_ack_next_] = PendingAck{tag, now}; tcp_ack_next_ = (tcp_ack_next_ + 1) % 8; }
+      tcp_last_send_ = now;
+      const uint32_t airtime = radio_wrapper_->getEstAirtimeFor(pkt->getRawLength());
+      tcp_send_peer_packet_(pkt, ct);
+      tcp_sent_(tag, 1000 + airtime * 16, ct.path_len == 0xff);
+      break;
+    }
+    case 26: case 27: {
+      if (len < 33 || (data[0] == 26 && len > 48) || (data[0] == 27 && len != 33)) { err(6); break; }
+      int idx = tcp_find_contact_(data + 1, 32);
+      if (idx < 0 || tcp_contacts_[idx].type != ADV_TYPE_REPEATER) { err(2); break; }
+      uint32_t now = millis();
+      if (tcp_last_send_ && now - tcp_last_send_ < 1000U) { err(4); break; }
+      const auto &ct = tcp_contacts_[idx];
+      mesh::Identity peer(ct.key); uint8_t secret[32]; mesh_->self_id.calcSharedSecret(secret, peer);
+      uint8_t payload[24]{}; uint32_t tag = rtc_clock_.getCurrentTimeUnique();
+      memcpy(payload, &tag, 4);
+      mesh::Packet *pkt = nullptr;
+      if (data[0] == 26) {
+        if (len > 33) memcpy(payload + 4, data + 33, len - 33);
+        pkt = mesh_->createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, mesh_->self_id, peer, secret, payload, 4 + len - 33);
+      } else {
+        payload[4] = 1; rng_.random(payload + 9, 4);
+        pkt = mesh_->createDatagram(PAYLOAD_TYPE_REQ, peer, secret, payload, 13);
+      }
+      memset(payload, 0, sizeof(payload)); memset(secret, 0, sizeof(secret));
+      if (!pkt) { err(3); break; }
+      tcp_remote_.command = data[0]; tcp_remote_.tag = tag; tcp_remote_.started = now; memcpy(tcp_remote_.key, ct.key, 32);
+      tcp_last_send_ = now;
+      uint32_t airtime = radio_wrapper_->getEstAirtimeFor(pkt->getRawLength());
+      tcp_send_peer_packet_(pkt, ct);
+      uint32_t login_tag = 0; memcpy(&login_tag, ct.key, 4);
+      tcp_sent_(data[0] == 26 ? login_tag : tag, 1000 + airtime * 16, ct.path_len == 0xff);
+      break;
+    }
     case 5:
       out[0] = 9; put32(1, rtc_clock_.getCurrentTime()); tcp_frame_(out, 5); break;
     case 6: {
@@ -829,6 +1091,18 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       break;
     }
     case 10: {
+      if (!tcp_direct_inbox_.empty()) {
+        const auto &msg = tcp_direct_inbox_.front();
+        size_t pos = 0;
+        out[pos++] = tcp_app_version_ >= 3 ? 16 : 7;
+        if (tcp_app_version_ >= 3) { out[pos++] = static_cast<uint8_t>(msg.snr); pos += 2; }
+        memcpy(out + pos, msg.key, 6); pos += 6;
+        out[pos++] = msg.path; out[pos++] = msg.type;
+        put32(pos, msg.timestamp); pos += 4;
+        memcpy(out + pos, msg.text.data(), msg.text.size());
+        if (tcp_frame_(out, pos + msg.text.size())) tcp_direct_inbox_.erase(tcp_direct_inbox_.begin());
+        break;
+      }
       if (tcp_inbox_.empty()) { out[0] = 10; tcp_frame_(out, 1); break; }
       const auto &msg = tcp_inbox_.front();
       size_t pos = 0;
@@ -1000,6 +1274,9 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
            name, parser.getType(),
            parser.hasLatLon() ? " (has GPS)" : "");
   this->owner_->bump_rtc_from_mesh(timestamp);
+  if (parser.isValid() && parser.hasName() && !id.matches(self_id))
+    owner_->tcp_note_contact_(id, parser.getType(), name, timestamp,
+       parser.hasLatLon() ? parser.getIntLat() : 0, parser.hasLatLon() ? parser.getIntLon() : 0);
   if (parser.isValid() && parser.getType() == ADV_TYPE_REPEATER && packet->getPathHashCount() == 0 && !(packet->hasTransportCodes() && packet->transport_codes[0] == 0 && packet->transport_codes[1] == 0)) this->owner_->note_neighbor(id);
 }
 
@@ -1059,21 +1336,53 @@ int EsphomeMesh::searchPeersByHash(const uint8_t *hash) {
     remote_active_ = false;
     memset(remote_secret_, 0, sizeof(remote_secret_));
   }
-  return owner_->remote_enabled() && remote_active_ && remote_peer_.isHashMatch(hash) ? 1 : 0;
+  peer_match_count_ = 0;
+  if (owner_->remote_enabled() && remote_active_ && remote_peer_.isHashMatch(hash))
+    peer_matches_[peer_match_count_++] = -1;
+  for (size_t i = 0; i < owner_->tcp_contacts_.size() && peer_match_count_ < 4; ++i) {
+    const auto &ct = owner_->tcp_contacts_[i];
+    if (memcmp(ct.key, hash, PATH_HASH_SIZE) != 0) continue;
+    if (remote_active_ && remote_peer_.matches(ct.key)) continue;
+    peer_matches_[peer_match_count_++] = static_cast<int>(i);
+  }
+  return peer_match_count_;
 }
 
 void EsphomeMesh::getPeerSharedSecret(uint8_t *dest, int idx) {
-  if (idx == 0 && remote_active_) memcpy(dest, remote_secret_, PUB_KEY_SIZE);
+  memset(dest, 0, PUB_KEY_SIZE);
+  if (idx < 0 || idx >= peer_match_count_) return;
+  int match = peer_matches_[idx];
+  if (match < 0) { if (remote_active_) memcpy(dest, remote_secret_, PUB_KEY_SIZE); }
+  else if (static_cast<size_t>(match) < owner_->tcp_contacts_.size())
+    self_id.calcSharedSecret(dest, owner_->tcp_contacts_[match].key);
 }
 
 bool EsphomeMesh::onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) {
-  if (idx == 0 && remote_active_ && mesh::Packet::isValidPathLen(path_len))
+  if (idx < 0 || idx >= peer_match_count_ || !mesh::Packet::isValidPathLen(path_len)) return false;
+  int match = peer_matches_[idx];
+  if (match < 0) {
+    if (!remote_active_) return false;
     remote_path_len_ = mesh::Packet::copyPath(remote_path_, path, path_len);
+    match = owner_->tcp_find_contact_(remote_peer_.pub_key, 32);
+  }
+  if (match >= 0) return owner_->tcp_peer_path_(packet, match, secret, path, path_len, extra_type, extra, extra_len);
   return false;
 }
 
+void EsphomeMesh::onAckRecv(mesh::Packet *packet, uint32_t ack_crc) {
+  owner_->tcp_ack_(packet, ack_crc);
+}
+
 void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) {
-  if (idx != 0 || !remote_active_ || type != PAYLOAD_TYPE_REQ || len < 5 || packet->hasTransportCodes()) return;
+  if (idx < 0 || idx >= peer_match_count_) return;
+  int match = peer_matches_[idx];
+  if (match >= 0 || type != PAYLOAD_TYPE_REQ) {
+    if (match < 0) match = owner_->tcp_find_contact_(remote_peer_.pub_key, 32);
+    if (match >= 0) owner_->tcp_peer_data_(packet, match, secret, type, data, len);
+    return;
+  }
+  // Contact recognition alone never grants repeater permissions.
+  if (!remote_active_ || len < 5 || packet->hasTransportCodes()) return;
   uint32_t ts;
   memcpy(&ts, data, 4);
   if (ts <= remote_last_ts_) return;
