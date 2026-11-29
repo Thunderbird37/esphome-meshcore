@@ -604,7 +604,7 @@ void EsphomeMesh::getPeerSharedSecret(uint8_t *dest, int idx) {
   if (idx == 0 && remote_active_) memcpy(dest, remote_secret_, PUB_KEY_SIZE);
 }
 
-bool EsphomeMesh::onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len) {
+bool EsphomeMesh::onPeerPathRecv(mesh::Packet *packet, int idx, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) {
   if (idx == 0 && remote_active_ && mesh::Packet::isValidPathLen(path_len))
     remote_path_len_ = mesh::Packet::copyPath(remote_path_, path, path_len);
   return false;
