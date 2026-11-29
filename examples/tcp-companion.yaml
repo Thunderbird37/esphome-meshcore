@@ -95,6 +95,20 @@ sensor:
       name: Mesh Radio RX Packets
     radio_rx_errors:
       name: Mesh Radio RX Errors
+    radio_crc_errors:
+      name: Mesh Radio CRC Errors
+    radio_header_errors:
+      name: Mesh Radio Header Errors
+    radio_spi_errors:
+      name: Mesh Radio SPI Errors
+    radio_other_errors:
+      name: Mesh Radio Other RX Errors
+    radio_rx_start_errors:
+      name: Mesh Radio RX Start Errors
+    radio_last_error:
+      name: Mesh Radio Last Radio Error
+    radio_last_error_uptime:
+      name: Mesh Radio Last Radio Error Uptime
     tx_zero_hop_adverts_queued:
       name: Mesh Zero-Hop Adverts Queued
     tx_flood_adverts_queued:
