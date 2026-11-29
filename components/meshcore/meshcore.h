@@ -171,6 +171,7 @@ class MeshCoreComponent : public Component {
   void set_repeater(bool repeater) { this->repeater_ = repeater; }
   void set_flood_limits(uint8_t all, uint8_t unscoped, uint8_t advert) { flood_max_ = all; flood_max_unscoped_ = unscoped; flood_max_advert_ = advert; }
   void add_region(const std::string &name);
+  void set_channel_scope(const std::string &channel, const std::string &scope);
   bool allow_forward(const mesh::Packet *packet);
   void set_forwarding_enabled(bool enabled) { forwarding_enabled_ = enabled; }
   bool forwarding_enabled() const { return repeater_ && forwarding_enabled_; }
@@ -210,7 +211,7 @@ class MeshCoreComponent : public Component {
   /// Send `text` on the channel matching `channel_name`. Returns false
   /// if the mesh isn't ready, the channel name is not in the configured
   /// list, or the underlying flood fails.
-  bool send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp = 0);
+  bool send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp = 0, const TransportKey *override_scope = nullptr);
 
   /// Adopt `mesh_timestamp` (UNIX epoch seconds, from a received packet)
   /// as our local RTC if it looks more accurate than what we have. The
@@ -255,6 +256,9 @@ class MeshCoreComponent : public Component {
    bool repeater_{false};
    uint8_t flood_max_{16}, flood_max_unscoped_{5}, flood_max_advert_{5};
    std::vector<TransportKey> region_keys_;
+   struct ChannelScope { std::string name; TransportKey key; };
+   std::vector<ChannelScope> channel_scopes_;
+   TransportKey tcp_scope_{};
    uint32_t forward_allowed_{0}, forward_denied_{0};
    bool forwarding_enabled_{true};
    struct Neighbor { uint8_t key[32]; uint32_t seen; };
