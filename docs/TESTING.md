@@ -38,3 +38,5 @@ Keep the previous working YAML and commit SHA. Before testing, export a backup o
 Open an issue with sanitized ESPHome logs, exact commit SHA and hardware revision. RadioLib GODMODE warning itself is expected; compiler errors are not.
 
 - Advert scheduling: on boot only local advert; independently verify local and flood timers in an isolated test, manual advert behavior, disabled periodic classes and wrap-safe retry. Verify that direct neighbor entries age out at the configured timeout and include elapsed last-heard time. Check raw radio RX/error counters and accepted advert/chat counters with a second radio.
+
+- Active discovery: with another current MeshCore repeater, run the HA button and the app's nearby-node scan separately. Confirm standard control request and response, matched random tag, 60-second timeout, prefix/full-key handling, both SNR directions, unknown-node labels, no automatic trusted contact or remote privileges. Check no reply to scoped/invalid requests or while forwarding disabled, one response per 30 seconds and scan cooldown. Verify absence of responses is reported as zero rather than an error.
