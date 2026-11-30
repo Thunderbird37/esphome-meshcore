@@ -541,6 +541,7 @@ class MeshCoreComponent : public Component {
   uint16_t tcp_port_{5000};
   int tcp_server_{-1}, tcp_client_{-1};
   bool tcp_started_{false};
+  bool tcp_raw_reported_{false}, tcp_raw_drop_reported_{false};
   uint8_t tcp_app_version_{3};
   uint32_t tcp_retry_ms_{0}, tcp_last_io_{0}, tcp_last_send_{0};
   std::vector<uint8_t> tcp_rx_, tcp_tx_;

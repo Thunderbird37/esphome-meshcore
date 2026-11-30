@@ -461,6 +461,7 @@ void MeshCoreComponent::tcp_close_client_() {
   if (tcp_client_ >= 0) lwip_close(tcp_client_);
   tcp_client_ = -1;
   tcp_started_ = false;
+  tcp_raw_reported_ = tcp_raw_drop_reported_ = false;
   discovery_from_app_ = false;
   tcp_app_version_ = 3;
   memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key));
@@ -1036,14 +1037,15 @@ bool MeshCoreComponent::tcp_contact_room_() {
 
 void MeshCoreComponent::tcp_pump_contacts_() {
   if (!tcp_contact_sync_active_ || tcp_client_ < 0) return;
-  for (int i=0; i<8 && tcp_tx_.size()<4096 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
+  // Keep the bulk contact stream well below the live-RX backlog cutoff.
+  for (int i=0; i<4 && tcp_tx_.size()<768 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
     const size_t idx = tcp_contact_sync_[tcp_contact_sync_pos_];
     if (idx >= tcp_contacts_.size()) { tcp_close_client_(); return; }
     tcp_contact_frame_(3,tcp_contacts_[idx]);
     if (tcp_client_<0) return;
     ++tcp_contact_sync_pos_;
   }
-  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_.size()<4096) {
+  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_.size()<768) {
     uint8_t out[5]{4}; memcpy(out+1,&tcp_contact_sync_latest_,4);
     tcp_frame_(out,sizeof(out));
     tcp_contact_sync_active_=false;
@@ -1272,14 +1274,12 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
   auto put32 = [&](size_t pos, uint32_t v) { memcpy(out + pos, &v, 4); };
   if (data[0] == 22 && len >= 2) {
     tcp_app_version_ = data[1];
-    out[0] = 13; out[1] = 13; // v13 feature negotiation; unsupported commands return errors
+    out[0] = 13; out[1] = 8; // restore proven app negotiation; only partial v13 commands implemented
     out[2] = TCP_CONTACT_LIMIT / 2; out[3] = tcp_slot_count_(); // include empty slots and reserved Public slot
     memcpy(out + 8, "29 Nov 2026", 11);
     memcpy(out + 20, "ESPHome MeshCore", 16);
     memcpy(out + 60, "TCP experimental", 16);
-    out[80] = 0; // companion repeat mode is distinct from repeater role
-    out[81] = path_hash_size_ - 1;
-    tcp_frame_(out, 82);
+    tcp_frame_(out, 80); // exact layout from last known working live-path build
     return;
   }
   if (data[0] == 1 && len >= 8) {
@@ -2813,14 +2813,23 @@ bool EsphomeMesh::forward_log_slot_() {
 }
 
 void EsphomeMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
-  if (!owner_->tcp_started_ || owner_->tcp_client_ < 0 || !raw || len <= 0 ||
-      len > 173 || owner_->tcp_tx_.size() > 4096) return;
+  if (!owner_->tcp_started_ || owner_->tcp_client_ < 0 || !raw || len <= 0) return;
+  if (len > 173 || owner_->tcp_tx_.size() > 4096) {
+    if (!owner_->tcp_raw_drop_reported_) {
+      owner_->tcp_raw_drop_reported_ = true;
+      ESP_LOGW(TAG, "TCP live RX frame skipped: raw=%d backlog=%u", len, (unsigned)owner_->tcp_tx_.size());
+    }
+    return;
+  }
   uint8_t out[176];
   out[0] = 0x88; // upstream PUSH_CODE_LOG_RX_DATA
   out[1] = static_cast<uint8_t>(static_cast<int8_t>(std::max(-128.0f, std::min(127.0f, snr * 4.0f))));
   out[2] = static_cast<uint8_t>(static_cast<int8_t>(std::max(-128.0f, std::min(127.0f, rssi))));
   memcpy(out + 3, raw, len);
-  owner_->tcp_frame_(out, len + 3);
+  if (owner_->tcp_frame_(out, len + 3) && !owner_->tcp_raw_reported_) {
+    owner_->tcp_raw_reported_ = true;
+    ESP_LOGI(TAG, "TCP live RX 0x88 queued: raw=%d bytes", len);
+  }
 }
 
 mesh::DispatcherAction EsphomeMesh::onRecvPacket(mesh::Packet *packet) {
