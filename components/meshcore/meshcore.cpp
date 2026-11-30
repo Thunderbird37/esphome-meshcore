@@ -280,6 +280,11 @@ void MeshCoreComponent::loop() {
   if (!this->ready_) {
     return;
   }
+  // While retuned, only the RF test owns the radio. No Mesh/TCP dispatch.
+  if (this->service_rf_test_()) {
+    this->rtc_clock_.tick();
+    return;
+  }
   this->update_radio_reference_();
   this->poll_radio_monitor_();
   this->mesh_->loop();
@@ -372,8 +377,8 @@ bool MeshCoreComponent::send_text_message(const std::string &text) {
 }
 
 bool MeshCoreComponent::send_text_message(const std::string &channel_name, const std::string &text, uint32_t timestamp, const TransportKey *override_scope) {
-  if (!this->ready_) {
-    ESP_LOGW(TAG, "send_text_message dropped: mesh not ready");
+  if (!this->ready_ || rf_active_ || rf_requested_) {
+    ESP_LOGW(TAG, "send_text_message dropped: mesh not ready or RF test");
     return false;
   }
   // Locate the configured channel by name.
@@ -1377,7 +1382,7 @@ bool MeshCoreComponent::test_advert(bool flood, const std::string &scope_name) {
 }
 
 bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope) {
-  if (!this->ready_ || !this->mesh_) return false;
+  if (!this->ready_ || !this->mesh_ || rf_active_ || rf_requested_) return false;
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
   AdvertDataBuilder builder = this->gps_valid_
@@ -1488,7 +1493,7 @@ bool MeshCoreComponent::discover_repeaters() {
 }
 
 bool MeshCoreComponent::start_discovery_(const uint8_t *payload, size_t len, bool from_app) {
-  if (!ready_ || !mesh_ || (len != 6 && len != 10) ||
+  if (!ready_ || !mesh_ || rf_active_ || rf_requested_ || (len != 6 && len != 10) ||
       (payload[0] != 0x80 && payload[0] != 0x81) || !payload[1]) return false;
   uint32_t now = millis();
   if (discovery_started_ && now - discovery_started_ms_ < 60000U) {
@@ -1867,7 +1872,7 @@ void MeshCoreComponent::publish_radio_registers_() {
 
 bool MeshCoreComponent::request_radio_reference(bool enabled) {
 #if defined(USE_SX1262)
-  if (!ready_ || !radio_ || !radio_wrapper_) return false;
+  if (!ready_ || !radio_ || !radio_wrapper_ || rf_active_ || rf_requested_) return false;
   reference_requested_ = enabled;
   if (enabled) reference_started_ms_ = millis();
   ESP_LOGI(TAG, "SX1262 reference RX requested: %s (10 min maximum requested duration)", enabled ? "on" : "off");
@@ -1908,6 +1913,154 @@ void MeshCoreComponent::update_radio_reference_() {
   monitor_rssi_ = NAN;
   ESP_LOGI(TAG, "SX1262 reference RX %s; frequency, power and RF-switch unchanged",
            reference_active_ ? "active" : "inactive");
+#endif
+}
+
+// Tests are intentionally RX-only, with a fixed time limit and no persisted settings.
+bool MeshCoreComponent::request_rf_test(int sf, int offset_khz, bool boost, bool sweep) {
+#if defined(USE_SX1262)
+  if (!ready_ || !radio_ || !radio_wrapper_ || rf_active_ || rf_requested_ ||
+      reference_active_ || reference_requested_ || discovery_active_ ||
+      (sf != 7 && sf != 8) || offset_khz < -20 || offset_khz > 20 ||
+      LORA_FREQ + offset_khz / 1000.0f < 863.0f ||
+      LORA_FREQ + offset_khz / 1000.0f > 870.0f ||
+      (sweep && (LORA_FREQ - 0.020f < 863.0f || LORA_FREQ + 0.020f > 870.0f))) {
+    ESP_LOGW(TAG, "RF test refused: busy, invalid profile or reference/discovery active");
+    return false;
+  }
+  rf_sf_ = sf; rf_offset_ = sweep ? 0 : offset_khz;
+  rf_boost_ = boost; rf_sweep_ = sweep; rf_step_ = 0;
+  rf_requested_ms_ = millis(); rf_requested_ = true;
+  rf_results_.clear(); rf_summary_ = "Waiting for idle radio and empty outbound queue";
+  ESP_LOGI(TAG, "RF test requested: SF%d offset %+d kHz boost=%d sweep=%d", sf, rf_offset_, boost, sweep);
+  return true;
+#else
+  (void) sf; (void) offset_khz; (void) boost; (void) sweep;
+  return false;
+#endif
+}
+
+void MeshCoreComponent::stop_rf_test() {
+  rf_requested_ = false;
+  if (rf_active_) { rf_restore_ = true; rf_restore_ms_ = 0; }
+  else rf_summary_ = "Stopped before start";
+}
+
+#if defined(USE_SX1262)
+bool MeshCoreComponent::apply_rf_test_profile_(int sf, int offset_khz, bool boost) {
+  // Dispatcher is suspended, and the wrapper TX interlock is already active.
+  radio_wrapper_->idle();
+  radio_->observe_rx = false;
+  const int16_t st = radio_->standby();
+  const int16_t fr = st == RADIOLIB_ERR_NONE ? radio_->setFrequency(LORA_FREQ + offset_khz / 1000.0f) : st;
+  const int16_t sp = fr == RADIOLIB_ERR_NONE ? radio_->setSpreadingFactor(sf) : fr;
+  const int16_t ga = sp == RADIOLIB_ERR_NONE ? radio_->setRxBoostedGainMode(boost) : sp;
+  if (st || fr || sp || ga) {
+    ESP_LOGE(TAG, "RF profile failed: standby=%d frequency=%d SF=%d gain=%d", st, fr, sp, ga);
+    return false;
+  }
+  radio_wrapper_->startRecv();
+  if (!radio_wrapper_->isInRecvMode()) {
+    ESP_LOGE(TAG, "RF profile RX start failed");
+    return false;
+  }
+  return true;
+}
+
+void MeshCoreComponent::start_rf_test_step_() {
+  rf_rx_base_ = radio_wrapper_->getPacketsRecv();
+  rf_errors_base_ = radio_wrapper_->getPacketsRecvErrors();
+  for (size_t i = 0; i < 6; ++i) rf_irq_base_[i] = radio_->irq_counts[i];
+  rf_best_rssi_ = NAN; rf_best_snr_ = NAN;
+  rf_step_ms_ = millis();
+  char buf[100];
+  snprintf(buf, sizeof(buf), "RX-only SF%d %+.0f kHz boost=%s step %d/%d",
+           rf_sf_, (double) rf_offset_, rf_boost_ ? "on" : "off", rf_step_ + 1, rf_sweep_ ? 9 : 1);
+  rf_summary_ = buf;
+  ESP_LOGI(TAG, "%s; %.3f MHz", buf, (double) LORA_FREQ + rf_offset_ / 1000.0);
+}
+
+void MeshCoreComponent::finish_rf_test_step_() {
+  char buf[220];
+  snprintf(buf, sizeof(buf), "SF%d %+d kHz boost=%d RX=%u err=%u pre=%u hdr=%u badhdr=%u CRC=%u bestRSSI=%.1f SNR=%.1f",
+           rf_sf_, rf_offset_, rf_boost_,
+           (unsigned)(radio_wrapper_->getPacketsRecv() - rf_rx_base_),
+           (unsigned)(radio_wrapper_->getPacketsRecvErrors() - rf_errors_base_),
+           (unsigned)(radio_->irq_counts[0] - rf_irq_base_[0]),
+           (unsigned)(radio_->irq_counts[2] - rf_irq_base_[2]),
+           (unsigned)(radio_->irq_counts[3] - rf_irq_base_[3]),
+           (unsigned)(radio_->irq_counts[4] - rf_irq_base_[4]),
+           (double)rf_best_rssi_, (double)rf_best_snr_);
+  ESP_LOGI(TAG, "RF test result: %s", buf);
+  // Keep the last complete result for HA; every step remains in the log.
+  rf_results_ = buf;
+}
+
+void MeshCoreComponent::restore_rf_test_() {
+  if (rf_restore_ms_ && millis() - rf_restore_ms_ < 2000U) return;
+  rf_restore_ms_ = millis();
+  if (!apply_rf_test_profile_(LORA_SF, 0, rf_original_boost_)) {
+    rf_summary_ = "Restore failed; TX locked, retrying original RF profile";
+    return;
+  }
+  radio_wrapper_->rx_test_lock = false;
+  rf_active_ = rf_restore_ = false;
+  monitor_peak_ = NAN; monitor_rssi_ = NAN;
+  rf_summary_ = "Restored; " + rf_results_;
+  ESP_LOGI(TAG, "RF test restored original frequency/SF/gain; mesh resumed");
+}
+#endif
+
+bool MeshCoreComponent::service_rf_test_() {
+#if defined(USE_SX1262)
+  if (rf_requested_ && !rf_active_) {
+    if (millis() - rf_requested_ms_ >= 15000U) {
+      rf_requested_ = false; rf_summary_ = "Cancelled: radio or queue busy";
+      ESP_LOGW(TAG, "%s", rf_summary_.c_str());
+      return false;
+    }
+    if (!radio_wrapper_->isInRecvMode() || packet_mgr_->getOutboundTotal() != 0 ||
+        radio_wrapper_->isReceivingPacket() || digitalRead(P_LORA_DIO_1) == HIGH) return false;
+    const uint32_t irq = radio_->getIrqFlags();
+    if (irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_HEADER_VALID |
+               RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED)) return false;
+    rf_original_boost_ = radio_->getRxBoostedGainMode();
+    rf_active_ = true; rf_requested_ = false;
+    radio_wrapper_->rx_test_lock = true;
+    if (!apply_rf_test_profile_(rf_sf_, rf_offset_, rf_boost_)) {
+      rf_results_ = "Profile setup failed";
+      rf_restore_ = true; rf_restore_ms_ = 0;
+    } else start_rf_test_step_();
+  }
+  if (!rf_active_) return false;
+  if (rf_restore_) { restore_rf_test_(); return true; }
+
+  // Do not decode MeshCore payloads, update contacts, ACK or forward test packets.
+  // The wrapper still consumes RX interrupts and maintains raw packet counters.
+  uint8_t bytes[MAX_TRANS_UNIT + 1];
+  radio_->getIrqFlags();
+  const int len = radio_wrapper_->recvRaw(bytes, MAX_TRANS_UNIT);
+  if (len > 0) {
+    const float rssi = radio_wrapper_->getLastRSSI(), snr = radio_wrapper_->getLastSNR();
+    if (std::isnan(rf_best_rssi_) || rssi > rf_best_rssi_) rf_best_rssi_ = rssi;
+    if (std::isnan(rf_best_snr_) || snr > rf_best_snr_) rf_best_snr_ = snr;
+    ESP_LOGI(TAG, "RF test packet: SF%d %+d kHz len=%d RSSI=%.1f SNR=%.1f", rf_sf_, rf_offset_, len, (double)rssi, (double)snr);
+  }
+  // Let upstream expire stale activity IRQs; no channel scan or TX.
+  radio_wrapper_->isReceivingPacket();
+  const uint32_t duration = rf_sweep_ ? 45000U : 120000U;
+  if (millis() - rf_step_ms_ >= duration) {
+    finish_rf_test_step_();
+    static const int offsets[] = {0,-5,5,-10,10,-15,15,-20,20};
+    if (rf_sweep_ && rf_step_ < 8) {
+      ++rf_step_; rf_offset_ = offsets[rf_step_];
+      if (apply_rf_test_profile_(rf_sf_, rf_offset_, rf_boost_)) start_rf_test_step_();
+      else { rf_results_ = "Sweep profile failed"; rf_restore_ = true; rf_restore_ms_ = 0; }
+    } else { rf_restore_ = true; rf_restore_ms_ = 0; }
+  }
+  return true;
+#else
+  return false;
 #endif
 }
 
