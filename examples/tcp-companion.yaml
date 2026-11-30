@@ -176,3 +176,28 @@ button:
     on_press:
       - meshcore.send_self_advert:
           id: mesh_hub
+  - platform: template
+    name: Test Zero-Hop Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(false);
+  - platform: template
+    name: Test Unscoped Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true);
+  - platform: template
+    name: Test de-mitte Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true, "de-mitte");
+  - platform: template
+    name: Start Reference RX 10 min
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(true);
+  - platform: template
+    name: Stop Reference RX
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(false);
+
+binary_sensor:
+  - platform: template
+    name: Reference RX Active
+    lambda: return id(mesh_hub).radio_reference_active();
