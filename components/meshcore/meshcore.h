@@ -111,7 +111,10 @@ class MonitorSX1262Wrapper : public CustomSX1262Wrapper {
       : CustomSX1262Wrapper(radio, board), monitor_(radio) {}
   // Expose the inherited standby/state transition only on this test wrapper.
   using RadioLibWrapper::idle;
+  using RadioLibWrapper::startRecv;
+  bool rx_test_lock{false};
   bool startSendRaw(const uint8_t *data, int len) override {
+    if (rx_test_lock) return false;
     monitor_.observe_rx = false;
     return CustomSX1262Wrapper::startSendRaw(data, len);
   }
@@ -382,6 +385,11 @@ class MeshCoreComponent : public Component {
   // SX1262 test mode is RAM-only, expires after 10 minutes, no RF retuning.
   bool request_radio_reference(bool enabled);
   bool radio_reference_active() const { return reference_active_; }
+  // RX-only test, never persists or retunes while the dispatcher is active.
+  bool request_rf_test(int sf, int offset_khz, bool boost, bool sweep = false);
+  void stop_rf_test();
+  bool rf_test_active() const { return rf_active_; }
+  std::string rf_test_summary() const { return rf_summary_; }
 
   /// Send `text` on the channel matching `channel_name`. Returns false
   /// if the mesh isn't ready, the channel name is not in the configured
@@ -406,6 +414,21 @@ class MeshCoreComponent : public Component {
   void start_mesh_();
   void poll_radio_monitor_();
   void update_radio_reference_();
+  bool service_rf_test_();
+#if defined(USE_SX1262)
+  bool apply_rf_test_profile_(int sf, int offset_khz, bool boost);
+  void finish_rf_test_step_();
+  void start_rf_test_step_();
+  void restore_rf_test_();
+#endif
+  bool rf_requested_{false}, rf_active_{false}, rf_restore_{false}, rf_sweep_{false};
+  bool rf_boost_{true}, rf_original_boost_{false};
+  int rf_sf_{8}, rf_offset_{0}, rf_step_{0};
+  uint32_t rf_requested_ms_{0}, rf_step_ms_{0}, rf_restore_ms_{0};
+  uint32_t rf_rx_base_{0}, rf_errors_base_{0}, rf_irq_base_[6]{};
+  float rf_best_rssi_{NAN}, rf_best_snr_{NAN};
+  std::string rf_summary_{"Idle"};
+  std::string rf_results_;
   bool reference_requested_{false}, reference_active_{false};
   uint32_t reference_started_ms_{0};
   void publish_radio_registers_();
