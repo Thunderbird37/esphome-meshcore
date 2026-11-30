@@ -497,7 +497,7 @@ class MeshCoreComponent : public Component {
   ESPPreferenceObject contact_prefs_store_;
   bool tcp_save_contact_prefs_();
   bool tcp_contact_room_();
-  std::vector<TcpContact> tcp_contact_sync_;
+  std::vector<uint16_t> tcp_contact_sync_;
   size_t tcp_contact_sync_pos_{0};
   uint32_t tcp_contact_sync_latest_{0};
   bool tcp_contact_sync_active_{false};

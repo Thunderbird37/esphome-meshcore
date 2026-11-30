@@ -466,8 +466,8 @@ void MeshCoreComponent::tcp_close_client_() {
   memset(tcp_scope_.key, 0, sizeof(tcp_scope_.key));
   tcp_unscoped_ = false;
   tcp_remote_.command = 0;
-  tcp_guests_.clear();
-  tcp_contact_sync_active_ = false; std::vector<TcpContact>().swap(tcp_contact_sync_); tcp_contact_sync_pos_ = 0;
+  tcp_guests_.clear(); tcp_guest_last_send_ = 0;
+  tcp_contact_sync_active_ = false; std::vector<uint16_t>().swap(tcp_contact_sync_); tcp_contact_sync_pos_ = 0;
   tcp_rx_.clear();
   tcp_tx_.clear();
 }
@@ -638,6 +638,11 @@ void MeshCoreComponent::tcp_loop_() {
     }
   }
   if (tcp_client_ < 0) return;
+  tcp_guests_.erase(std::remove_if(tcp_guests_.begin(), tcp_guests_.end(), [now](const PendingGuest &p) {
+    if (now - p.started < 60000U) return false;
+    ESP_LOGI(TAG, "Guest query expired peer=%02x%02x%02x tag=%u", p.key[0],p.key[1],p.key[2],(unsigned)p.tag);
+    return true;
+  }), tcp_guests_.end());
   if (now - tcp_last_io_ >= 120000U) { tcp_close_client_(); return; }
   if (!tcp_tx_.empty()) {
     int n = lwip_send(tcp_client_, tcp_tx_.data(), tcp_tx_.size(), 0);
@@ -916,7 +921,9 @@ void MeshCoreComponent::tcp_load_contacts_() {
         decoded.push_back(ct);
       }
       if (pos != len) return;
-      tcp_contacts_.reserve(TCP_CONTACT_LIMIT);
+      // Release the serialized buffer before growing the live table.
+      std::vector<uint8_t>().swap(data);
+      tcp_contacts_.reserve(decoded.size());
       for (const auto &ct : decoded) restore(ct);
       ESP_LOGI(TAG, "Contacts restored: %u", (unsigned)tcp_contacts_.size());
       return;
@@ -947,12 +954,23 @@ void MeshCoreComponent::tcp_save_contacts_() {
   // Put favourites first, then newest contacts.
   std::vector<const TcpContact *> ordered;
   for (const auto &ct : tcp_contacts_) ordered.push_back(&ct);
-  std::stable_sort(ordered.begin(), ordered.end(), [](const TcpContact *a, const TcpContact *b) {
-    if ((a->flags & 1) != (b->flags & 1)) return (a->flags & 1) != 0;
+  auto protected_contact = [&](const TcpContact *ct) {
+    if (ct->flags & 1) return true;
+    return std::any_of(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(),
+      [&](const TcpDirect &msg){ return memcmp(msg.key, ct->key, 32) == 0; });
+  };
+  std::stable_sort(ordered.begin(), ordered.end(), [&](const TcpContact *a, const TcpContact *b) {
+    const bool pa = protected_contact(a), pb = protected_contact(b);
+    if (pa != pb) return pa;
     return a->lastmod > b->lastmod;
   });
   std::vector<uint8_t> data(8,0);
-  data.reserve(8 + ordered.size() * 147);
+  size_t need = 8;
+  for (const auto *ct : ordered) {
+    need += 52 + strnlen(ct->name,31) +
+        (ct->path_len == 0xff ? 0 : (ct->path_len & 63U) * ((ct->path_len >> 6) + 1U));
+  }
+  data.reserve(need);
   uint32_t version = 2, count = 0;
   memcpy(data.data(), &version, 4);
   std::vector<size_t> ends;
@@ -980,9 +998,9 @@ void MeshCoreComponent::tcp_save_contacts_() {
       if (err == ESP_OK) { err = nvs_commit(handle); break; }
       if ((err != ESP_ERR_NVS_NOT_ENOUGH_SPACE && err != ESP_ERR_NVS_VALUE_TOO_LONG) || count == 0) break;
       // Do not deliberately truncate saved favourites.
-      const uint32_t favourites = std::count_if(ordered.begin(),ordered.end(),[](const TcpContact *ct){return (ct->flags & 1)!=0;});
-      if (count <= favourites) break;
-      const uint32_t trim = std::min<uint32_t>(count-favourites, std::max<uint32_t>(1,count/4));
+      const uint32_t protected_count = static_cast<uint32_t>(std::count_if(ordered.begin(),ordered.end(),protected_contact));
+      if (count <= protected_count) break;
+      const uint32_t trim = std::min<uint32_t>(count-protected_count, std::max<uint32_t>(1,count/4));
       count -= trim; data.resize(count ? ends[count-1] : 8);
     }
     nvs_close(handle);
@@ -1002,7 +1020,7 @@ bool MeshCoreComponent::tcp_contact_room_() {
   auto victim = tcp_contacts_.end();
   for (auto it = tcp_contacts_.begin(); it != tcp_contacts_.end(); ++it) {
     if (it->flags & 1) continue; // favourite
-    if (tcp_remote_.command && memcmp(it->key,tcp_remote_.key,32)==0) continue;
+    if (tcp_remote_.command && millis() - tcp_remote_.started < 120000U && memcmp(it->key,tcp_remote_.key,32)==0) continue;
     bool pending = std::any_of(tcp_direct_inbox_.begin(),tcp_direct_inbox_.end(),
       [&](const TcpDirect &m){return memcmp(m.key,it->key,32)==0;});
     if (pending) continue;
@@ -1019,7 +1037,9 @@ bool MeshCoreComponent::tcp_contact_room_() {
 void MeshCoreComponent::tcp_pump_contacts_() {
   if (!tcp_contact_sync_active_ || tcp_client_ < 0) return;
   for (int i=0; i<8 && tcp_tx_.size()<4096 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
-    tcp_contact_frame_(3,tcp_contact_sync_[tcp_contact_sync_pos_]);
+    const size_t idx = tcp_contact_sync_[tcp_contact_sync_pos_];
+    if (idx >= tcp_contacts_.size()) { tcp_close_client_(); return; }
+    tcp_contact_frame_(3,tcp_contacts_[idx]);
     if (tcp_client_<0) return;
     ++tcp_contact_sync_pos_;
   }
@@ -1027,7 +1047,7 @@ void MeshCoreComponent::tcp_pump_contacts_() {
     uint8_t out[5]{4}; memcpy(out+1,&tcp_contact_sync_latest_,4);
     tcp_frame_(out,sizeof(out));
     tcp_contact_sync_active_=false;
-    std::vector<TcpContact>().swap(tcp_contact_sync_);
+    std::vector<uint16_t>().swap(tcp_contact_sync_);
   }
 }
 
@@ -1292,9 +1312,10 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (since > rtc_clock_.getCurrentTime() + 60U) since = 0;
       tcp_contact_sync_.clear(); tcp_contact_sync_pos_ = 0;
       tcp_contact_sync_.reserve(tcp_contacts_.size());
-      for (const auto &contact : tcp_contacts_) {
+      for (size_t idx = 0; idx < tcp_contacts_.size(); ++idx) {
+        const auto &contact = tcp_contacts_[idx];
         latest = std::max(latest, contact.lastmod);
-        if (contact.lastmod >= since) tcp_contact_sync_.push_back(contact);
+        if (contact.lastmod >= since) tcp_contact_sync_.push_back(static_cast<uint16_t>(idx));
       }
       tcp_contact_sync_latest_ = latest; tcp_contact_sync_active_ = true;
       break;
