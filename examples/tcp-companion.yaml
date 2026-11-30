@@ -29,7 +29,8 @@ meshcore:
   dio1_pin: GPIO33
   rxen_pin: GPIO16
   txen_pin: GPIO17
-  rf_switch_inverted: true
+  # Waveshare Core1262-868M: RXEN high in RX, TXEN high in TX.
+  rf_switch_inverted: false
   dio2_as_rf_switch: false
   tcxo_voltage: 1.8
   frequency: 869.618
