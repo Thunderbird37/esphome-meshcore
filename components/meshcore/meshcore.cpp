@@ -280,6 +280,7 @@ void MeshCoreComponent::loop() {
   if (!this->ready_) {
     return;
   }
+  this->update_radio_reference_();
   this->poll_radio_monitor_();
   this->mesh_->loop();
   this->rtc_clock_.tick();
@@ -1359,7 +1360,23 @@ void MeshCoreComponent::bump_rtc_from_mesh(uint32_t mesh_timestamp) {
   global_preferences->sync();
 }
 
-bool MeshCoreComponent::send_self_advert_(bool flood) {
+bool MeshCoreComponent::test_advert(bool flood, const std::string &scope_name) {
+  if (!ready_ || !mesh_ || (!flood && !scope_name.empty())) return false;
+  const uint32_t now = millis();
+  if (now - last_zero_hop_advert_ms_ < 5000U || now - last_flood_advert_ms_ < 5000U) {
+    ESP_LOGW(TAG, "Advert test refused: wait at least 5 seconds between adverts");
+    return false;
+  }
+  if (scope_name.empty()) return send_self_advert_(flood);
+  const std::string canonical = scope_name[0] == '#' ? scope_name : "#" + scope_name;
+  for (size_t i = 0; i < region_names_.size(); ++i) {
+    if (region_names_[i] == canonical) return send_self_advert_(true, &region_keys_[i]);
+  }
+  ESP_LOGW(TAG, "Advert test refused: scope not configured");
+  return false;
+}
+
+bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope) {
   if (!this->ready_ || !this->mesh_) return false;
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
@@ -1372,21 +1389,29 @@ bool MeshCoreComponent::send_self_advert_(bool flood) {
 
   mesh::Packet *pkt = this->mesh_->createAdvert(this->mesh_->self_id, buf, len);
   if (pkt == nullptr) {
-    if (flood) { flood_retry_pending_ = true; flood_retry_ms_ = millis(); }
-    else { zero_hop_retry_pending_ = true; zero_hop_retry_ms_ = millis(); }
-    ESP_LOGW(TAG, "self-advert: createAdvert failed (pool free=%d), will retry in 5s",
-             this->packet_mgr_->getFreeCount());
+    // Never convert a failed explicitly scoped advert into an unscoped retry.
+    if (!scope) {
+      if (flood) { flood_retry_pending_ = true; flood_retry_ms_ = millis(); }
+      else { zero_hop_retry_pending_ = true; zero_hop_retry_ms_ = millis(); }
+    }
+    ESP_LOGW(TAG, "self-advert: createAdvert failed (pool free=%d), retry=%s",
+             this->packet_mgr_->getFreeCount(), scope ? "manual" : "5s");
     return false;
   }
   if (flood) {
-    mesh_->sendFlood(pkt);
+    if (scope) {
+      uint16_t codes[2]{scope->calcTransportCode(pkt), 0};
+      mesh_->sendFlood(pkt, codes);
+    } else mesh_->sendFlood(pkt);
     last_flood_advert_ms_ = millis(); flood_retry_pending_ = false; ++tx_flood_adverts_queued_;
   } else {
     mesh_->sendZeroHop(pkt);
     last_zero_hop_advert_ms_ = millis(); zero_hop_retry_pending_ = false; ++tx_zero_hop_adverts_queued_;
   }
   // Dispatcher owns the queued packet.
-  ESP_LOGD(TAG, "self-advert queued: '%s' %s type=%d (%u bytes)", node_name_.c_str(), flood ? "flood" : "zero-hop", adv_type, (unsigned) len);
+  ESP_LOGI(TAG, "self-advert queued: '%s' %s type=%d (%u bytes), epoch=%u",
+           node_name_.c_str(), flood ? (scope ? "scoped flood" : "unscoped flood") : "zero-hop",
+           adv_type, (unsigned) len, (unsigned) rtc_clock_.getCurrentTime());
   return true;
 }
 
@@ -1840,8 +1865,55 @@ void MeshCoreComponent::publish_radio_registers_() {
 #endif
 }
 
+bool MeshCoreComponent::request_radio_reference(bool enabled) {
+#if defined(USE_SX1262)
+  if (!ready_ || !radio_ || !radio_wrapper_) return false;
+  reference_requested_ = enabled;
+  if (enabled) reference_started_ms_ = millis();
+  ESP_LOGI(TAG, "SX1262 reference RX requested: %s (10 min maximum requested duration)", enabled ? "on" : "off");
+  return true;
+#else
+  (void) enabled;
+  return false;
+#endif
+}
+
+void MeshCoreComponent::update_radio_reference_() {
+#if defined(USE_SX1262)
+  if (reference_requested_ && millis() - reference_started_ms_ >= 600000U)
+    reference_requested_ = false;
+  if (reference_requested_ == reference_active_ || !radio_wrapper_->isInRecvMode()) return;
+  // Do not disturb TX, a detected reception or a pending RX-done interrupt.
+  if (radio_wrapper_->isReceivingPacket()) return;
+  const uint32_t irq = radio_->getIrqFlags();
+  if (irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_HEADER_VALID |
+             RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED)) return;
+  if (digitalRead(P_LORA_DIO_1) == HIGH) return;
+  // One receive re-arm at a quiet boundary. The dispatcher owns the next startRecv.
+  // A new RF packet arriving in this short transition could be lost.
+  radio_wrapper_->idle();
+  radio_->observe_rx = false;
+  radio_->reference_mode = reference_requested_;
+  if (reference_requested_) {
+    const auto timing = radio_wrapper_->calcMaxPacketMillis(
+        LORA_SF, LORA_BW, LORA_CR, radio_wrapper_->preambleLengthForSF(LORA_SF));
+    radio_->setPreambleMillis(timing.preambleMillis);
+    radio_->setMaxPayloadMillis(timing.payloadMillis);
+  } else {
+    radio_->setPreambleMillis(66);
+    radio_->setMaxPayloadMillis(3934);
+  }
+  reference_active_ = reference_requested_;
+  monitor_peak_ = NAN;
+  monitor_rssi_ = NAN;
+  ESP_LOGI(TAG, "SX1262 reference RX %s; frequency, power and RF-switch unchanged",
+           reference_active_ ? "active" : "inactive");
+#endif
+}
+
 void MeshCoreComponent::poll_radio_monitor_() {
 #if defined(USE_SX1262)
+  if (reference_active_) return; // no extra diagnostic SPI reads during reference test
   const uint32_t now = millis();
   // SPI access remains on the dispatcher loop, never in the ISR.
   if (radio_wrapper_->isInRecvMode()) {
