@@ -469,8 +469,18 @@ class MeshCoreComponent : public Component {
     int32_t lat{0}, lon{0};
   };
   std::vector<TcpContact> tcp_contacts_;
-  struct StoredContacts { uint32_t version, count; TcpContact contacts[32]; };
-  ESPPreferenceObject tcp_contacts_pref_;
+  static constexpr size_t TCP_CONTACT_LIMIT = 256;
+  struct StoredContacts { uint32_t version, count; TcpContact contacts[32]; }; // legacy only
+  struct ContactPrefs { uint8_t version{1}, manual{1}, flags{0x1f}, max_hops{0}; };
+  ContactPrefs contact_prefs_;
+  ESPPreferenceObject contact_prefs_store_;
+  bool tcp_save_contact_prefs_();
+  bool tcp_contact_room_();
+  std::vector<TcpContact> tcp_contact_sync_;
+  size_t tcp_contact_sync_pos_{0};
+  uint32_t tcp_contact_sync_latest_{0};
+  bool tcp_contact_sync_active_{false};
+  void tcp_pump_contacts_();
   bool tcp_contacts_dirty_{false};
   uint32_t tcp_contacts_dirty_ms_{0};
   void tcp_load_contacts_();
@@ -478,7 +488,7 @@ class MeshCoreComponent : public Component {
   void tcp_contacts_changed_();
   int tcp_find_contact_(const uint8_t *key, size_t len) const;
   void tcp_contact_frame_(uint8_t code, const TcpContact &contact);
-  void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon);
+  void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon, uint8_t hops);
   struct TcpAdvertPath { uint8_t key[32]{}, path[MAX_PATH_SIZE]{}, path_len{0}; uint32_t received{0}, seen_ms{0}; };
   std::vector<TcpAdvertPath> tcp_advert_paths_;
   void tcp_note_advert_path_(const mesh::Identity &id, const mesh::Packet *packet);
