@@ -2178,6 +2178,7 @@ void MeshCoreComponent::publish_stats_() {
   const uint32_t delta = tx - last_tx_airtime_;
   last_tx_airtime_ = tx;
   last_stats_ms_ = now;
+  mesh_->log_forward_summary_();
   neighbors_.erase(std::remove_if(neighbors_.begin(), neighbors_.end(), [this, now](const Neighbor &n) {
     return now - n.seen >= neighbor_timeout_ms_;
   }), neighbors_.end());
@@ -2223,40 +2224,161 @@ void MeshCoreComponent::publish_stats_() {
 bool MeshCoreComponent::allow_forward(const mesh::Packet *packet) {
   if (!repeater_) return false;
   bool allowed = forwarding_enabled_;
+  int denial = allowed ? -1 : 0;
   if (allowed && packet->isRouteFlood()) {
     allowed = !mesh::isFloodHopLimitExceeded(packet, flood_max_, flood_max_unscoped_, flood_max_advert_);
+    if (!allowed) denial = 1;
     if (allowed) {
       const uint8_t size = packet->getPathHashSize();
       const uint8_t count = packet->getPathHashCount();
       uint8_t matches = 0;
-      if (size < 1 || size > 3) allowed = false;
+      if (size < 1 || size > 3) { allowed = false; denial = 2; }
       else {
         for (uint8_t i = 0; i < count; ++i) if (mesh_->self_id.isHashMatch(packet->path + i * size, size)) ++matches;
-        if (matches >= (size == 1 ? 2 : 1)) allowed = false;
+        if (matches >= (size == 1 ? 2 : 1)) { allowed = false; denial = 3; }
       }
     }
     if (allowed && packet->hasTransportCodes()) {
       allowed = false;
-      for (const auto &key : region_keys_) {
-        if (key.calcTransportCode(packet) == packet->transport_codes[0]) {
+      for (size_t i = 0; i < region_keys_.size(); ++i) {
+        if (region_keys_[i].calcTransportCode(packet) == packet->transport_codes[0]) {
           allowed = true;
+          if (i < region_names_.size()) forward_policy_scope_ = region_names_[i].c_str();
           break;
         }
       }
+      if (!allowed) denial = 4;
     }
   }
   if (allowed) {
     ++forward_allowed_;
-    ESP_LOGD(TAG, "fwd allowed: type=%u hops=%u", (unsigned) packet->getPayloadType(), (unsigned) packet->getPathHashCount());
+    forward_policy_reason_ = "allowed";
   } else {
     ++forward_denied_;
-    ESP_LOGD(TAG, "fwd denied: type=%u hops=%u", (unsigned) packet->getPayloadType(), (unsigned) packet->getPathHashCount());
+    static const char *const reasons[] = {"disabled", "hop-limit", "invalid-path", "loop", "unknown-region"};
+    if (denial >= 0 && denial < 5) {
+      ++forward_denial_counts_[denial];
+      forward_policy_reason_ = reasons[denial];
+    } else forward_policy_reason_ = "denied";
   }
   return allowed;
 }
 
 bool EsphomeMesh::allowPacketForward(const mesh::Packet *packet) {
   return this->owner_->allow_forward(packet);
+}
+
+namespace {
+// A short diagnostic correlation ID, not a unique identity or an authentication token.
+// TRACE includes its path length in MeshCore's hash, so RX/TX IDs can differ for TRACE.
+void forward_log_id(const mesh::Packet *packet, char (&out)[9]) {
+  uint8_t hash[MAX_HASH_SIZE];
+  packet->calculatePacketHash(hash);
+  static const char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < 4; ++i) {
+    const uint8_t byte = i < sizeof(hash) ? hash[i] : 0;
+    out[2*i] = hex[byte >> 4];
+    out[2*i+1] = hex[byte & 15];
+  }
+  out[8] = '\0';
+}
+}
+
+bool EsphomeMesh::forward_log_slot_() {
+  const uint32_t now = millis();
+  if (now - fwd_log_window_ms_ >= 10000U) {
+    fwd_log_window_ms_ = now;
+    fwd_log_lines_ = 0;
+  }
+  if (fwd_log_lines_ >= 20) { ++fwd_log_suppressed_; return false; }
+  ++fwd_log_lines_;
+  return true;
+}
+
+mesh::DispatcherAction EsphomeMesh::onRecvPacket(mesh::Packet *packet) {
+  if (!owner_->is_repeater()) return mesh::Mesh::onRecvPacket(packet);
+  ++fwd_rx_;
+  const auto type = packet->getPayloadType();
+  const auto hops = packet->getPathHashCount();
+  const auto hash_size = packet->getPathHashSize();
+  const bool flood = packet->isRouteFlood();
+  const bool scoped = packet->hasTransportCodes();
+  const int rssi = (int)_radio->getLastRSSI();
+  const float snr = packet->getSNR();
+  char id[9];
+  forward_log_id(packet, id);
+  const uint32_t dup_before = owner_->tables_.getNumDirectDups() + owner_->tables_.getNumFloodDups();
+  owner_->forward_policy_reason_ = "not-evaluated";
+  owner_->forward_policy_scope_ = scoped ? "scoped" : "unscoped";
+
+  // Call the original implementation exactly once. Its dedup counters are
+  // observed, never queried via wasSeen() again, which would mutate them.
+  const auto action = mesh::Mesh::onRecvPacket(packet);
+  const bool duplicate = dup_before != owner_->tables_.getNumDirectDups() + owner_->tables_.getNumFloodDups();
+  const bool scheduled = action != ACTION_RELEASE && action != ACTION_MANUAL_HOLD;
+  if (duplicate) ++fwd_dup_;
+  if (scheduled) ++fwd_scheduled_;
+  else if (action == ACTION_RELEASE) ++fwd_release_;
+
+  if (forward_log_slot_()) {
+    ESP_LOGI(TAG, "[FWD] RX id=%s type=%u route=%s hops=%u hash=%u scope=%s RSSI=%d SNR=%.1f policy=%s dup=%u action=%s delay=%lu ms",
+             id, (unsigned)type, flood ? "flood" : "direct", (unsigned)hops,
+             (unsigned)hash_size, owner_->forward_policy_scope_, rssi, (double)snr,
+             owner_->forward_policy_reason_, (unsigned)duplicate,
+             scheduled ? "retransmit" : (action == ACTION_RELEASE ? "release" : "hold"),
+             scheduled ? (unsigned long)(action & 0xFFFFFFU) : 0UL);
+  }
+  return action;
+}
+
+void EsphomeMesh::log_forward_tx_(mesh::Packet *packet, int len, bool success) {
+  if (!owner_->is_repeater()) return;
+  const bool flood = packet->isRouteFlood();
+  const uint8_t hops = packet->getPathHashCount();
+  const uint8_t size = packet->getPathHashSize();
+  // Own floods start with an empty path. A forwarded flood has our appended
+  // hash as its final hop. Direct ACKs can be queued inside upstream code,
+  // so do not infer their origin from the path alone.
+  const bool forwarded = flood && hops > 0 && size >= 1 && size <= 3 &&
+      (unsigned)hops * size <= MAX_PATH_SIZE &&
+      self_id.isHashMatch(packet->path + (hops - 1) * size, size);
+  if (forwarded) {
+    if (success) ++fwd_flood_tx_; else ++fwd_flood_fail_;
+  } else {
+    if (success) ++fwd_other_tx_; else ++fwd_other_fail_;
+  }
+  if (!forward_log_slot_()) return;
+  char id[9];
+  forward_log_id(packet, id);
+  ESP_LOGI(TAG, "[FWD] TX_%s id=%s class=%s type=%u hops=%u len=%d",
+           success ? "DONE" : "FAIL", id,
+           forwarded ? "forwarded-flood" : (flood ? "other-flood" : "direct-unclassified"),
+           (unsigned)packet->getPayloadType(), (unsigned)hops, len);
+}
+
+void EsphomeMesh::logTx(mesh::Packet *packet, int len) {
+  log_forward_tx_(packet, len, true);
+}
+
+void EsphomeMesh::logTxFail(mesh::Packet *packet, int len) {
+  log_forward_tx_(packet, len, false);
+}
+
+void EsphomeMesh::log_forward_summary_() {
+  if (!owner_->is_repeater()) return;
+  const auto *d = owner_->forward_denial_counts_;
+  ESP_LOGI(TAG, "[FWD] Summary since boot: enabled=%u rx=%lu dup=%lu retransmit=%lu release=%lu allowed=%lu denied=%lu",
+           (unsigned)owner_->forwarding_enabled(), (unsigned long)fwd_rx_,
+           (unsigned long)fwd_dup_, (unsigned long)fwd_scheduled_, (unsigned long)fwd_release_,
+           (unsigned long)owner_->forward_allowed_, (unsigned long)owner_->forward_denied_);
+  ESP_LOGI(TAG, "[FWD] Denied: disabled=%lu hop-limit=%lu invalid-path=%lu loop=%lu unknown-region=%lu",
+           (unsigned long)d[0], (unsigned long)d[1], (unsigned long)d[2],
+           (unsigned long)d[3], (unsigned long)d[4]);
+  ESP_LOGI(TAG, "[FWD] TX: forwarded-flood done=%lu fail=%lu other done=%lu fail=%lu queue=%d free=%d budget=%lu ms suppressed=%lu",
+           (unsigned long)fwd_flood_tx_, (unsigned long)fwd_flood_fail_,
+           (unsigned long)fwd_other_tx_, (unsigned long)fwd_other_fail_,
+           _mgr->getOutboundTotal(), _mgr->getFreeCount(), getRemainingTxBudget(),
+           (unsigned long)fwd_log_suppressed_);
 }
 
 void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
