@@ -1930,12 +1930,26 @@ bool MeshCoreComponent::request_rf_test(int sf, int offset_khz, bool boost, bool
   }
   rf_sf_ = sf; rf_offset_ = sweep ? 0 : offset_khz;
   rf_boost_ = boost; rf_sweep_ = sweep; rf_step_ = 0;
+  rf_switch_ab_ = false;
   rf_requested_ms_ = millis(); rf_requested_ = true;
   rf_results_.clear(); rf_summary_ = "Waiting for idle radio and empty outbound queue";
   ESP_LOGI(TAG, "RF test requested: SF%d offset %+d kHz boost=%d sweep=%d", sf, rf_offset_, boost, sweep);
   return true;
 #else
   (void) sf; (void) offset_khz; (void) boost; (void) sweep;
+  return false;
+#endif
+}
+
+bool MeshCoreComponent::request_rf_switch_ab_test() {
+#if defined(USE_SX1262) && defined(ESPHOME_MESHCORE_RXEN) && defined(ESPHOME_MESHCORE_TXEN)
+  // Use the configured on-air profile, unchanged gain, two equal RX-only windows.
+  if (!request_rf_test(LORA_SF, 0, true, false)) return false;
+  rf_switch_ab_ = true;
+  ESP_LOGI(TAG, "RF switch A/B requested: configured mapping then alternate mapping, 120 s each");
+  return true;
+#else
+  ESP_LOGW(TAG, "RF switch A/B requires SX1262 and both external RF switch pins");
   return false;
 #endif
 }
@@ -1947,7 +1961,7 @@ void MeshCoreComponent::stop_rf_test() {
 }
 
 #if defined(USE_SX1262)
-bool MeshCoreComponent::apply_rf_test_profile_(int sf, int offset_khz, bool boost) {
+bool MeshCoreComponent::apply_rf_test_profile_(int sf, int offset_khz, bool boost, bool alternate_switch) {
   // Dispatcher is suspended, and the wrapper TX interlock is already active.
   radio_wrapper_->idle();
   radio_->observe_rx = false;
@@ -1959,11 +1973,40 @@ bool MeshCoreComponent::apply_rf_test_profile_(int sf, int offset_khz, bool boos
     ESP_LOGE(TAG, "RF profile failed: standby=%d frequency=%d SF=%d gain=%d", st, fr, sp, ga);
     return false;
   }
+#if defined(ESPHOME_MESHCORE_RXEN) && defined(ESPHOME_MESHCORE_TXEN)
+  // Only change the external mapping in the dedicated RX-only test.
+  // The original mapping is also installed on every restore attempt before TX unlock.
+  const bool swapped = static_cast<bool>(ESPHOME_MESHCORE_RF_SWAP) != alternate_switch;
+  if (rf_switch_ab_) {
+    if (!radio_wrapper_->rx_test_lock) return false;
+    // Standby first, both control pins low before changing the RadioLib pin table.
+    digitalWrite(ESPHOME_MESHCORE_RXEN, LOW);
+    digitalWrite(ESPHOME_MESHCORE_TXEN, LOW);
+    radio_->setRfSwitchPins(swapped ? ESPHOME_MESHCORE_TXEN : ESPHOME_MESHCORE_RXEN,
+                           swapped ? ESPHOME_MESHCORE_RXEN : ESPHOME_MESHCORE_TXEN);
+  }
+#else
+  (void) alternate_switch;
+#endif
   radio_wrapper_->startRecv();
   if (!radio_wrapper_->isInRecvMode()) {
     ESP_LOGE(TAG, "RF profile RX start failed");
     return false;
   }
+#if defined(ESPHOME_MESHCORE_RXEN) && defined(ESPHOME_MESHCORE_TXEN)
+  if (rf_switch_ab_) {
+    rf_rxen_level_ = digitalRead(ESPHOME_MESHCORE_RXEN);
+    rf_txen_level_ = digitalRead(ESPHOME_MESHCORE_TXEN);
+    if (rf_rxen_level_ != (swapped ? LOW : HIGH) ||
+        rf_txen_level_ != (swapped ? HIGH : LOW)) {
+      ESP_LOGE(TAG, "RF switch RX GPIO mismatch: RXEN=%d TXEN=%d expected swapped=%d",
+               rf_rxen_level_, rf_txen_level_, swapped);
+      return false;
+    }
+    ESP_LOGI(TAG, "RF switch RX mapping %s: RXEN=%d TXEN=%d swapped=%d",
+             alternate_switch ? "alternate" : "configured", rf_rxen_level_, rf_txen_level_, swapped);
+  }
+#endif
   return true;
 }
 
@@ -1974,8 +2017,14 @@ void MeshCoreComponent::start_rf_test_step_() {
   rf_best_rssi_ = NAN; rf_best_snr_ = NAN;
   rf_step_ms_ = millis();
   char buf[100];
-  snprintf(buf, sizeof(buf), "RX-only SF%d %+.0f kHz boost=%s step %d/%d",
-           rf_sf_, (double) rf_offset_, rf_boost_ ? "on" : "off", rf_step_ + 1, rf_sweep_ ? 9 : 1);
+  if (rf_switch_ab_) {
+    snprintf(buf, sizeof(buf), "RF switch %s %d/2 RXEN=%d TXEN=%d SF%d boost=%s",
+             rf_step_ == 0 ? "A configured" : "B alternate", rf_step_ + 1,
+             rf_rxen_level_, rf_txen_level_, rf_sf_, rf_boost_ ? "on" : "off");
+  } else {
+    snprintf(buf, sizeof(buf), "RX-only SF%d %+.0f kHz boost=%s step %d/%d",
+             rf_sf_, (double) rf_offset_, rf_boost_ ? "on" : "off", rf_step_ + 1, rf_sweep_ ? 9 : 1);
+  }
   rf_summary_ = buf;
   ESP_LOGI(TAG, "%s; %.3f MHz", buf, (double) LORA_FREQ + rf_offset_ / 1000.0);
 }
@@ -1991,9 +2040,17 @@ void MeshCoreComponent::finish_rf_test_step_() {
            (unsigned)(radio_->irq_counts[3] - rf_irq_base_[3]),
            (unsigned)(radio_->irq_counts[4] - rf_irq_base_[4]),
            (double)rf_best_rssi_, (double)rf_best_snr_);
-  ESP_LOGI(TAG, "RF test result: %s", buf);
-  // Keep the last complete result for HA; every step remains in the log.
-  rf_results_ = buf;
+  if (rf_switch_ab_) {
+    char result[280];
+    snprintf(result, sizeof(result), "%s RXEN=%d TXEN=%d %s",
+             rf_step_ == 0 ? "A configured" : "B alternate", rf_rxen_level_, rf_txen_level_, buf);
+    ESP_LOGI(TAG, "RF switch A/B result: %s", result);
+    // Full results in the log; retain last result in the HA summary.
+    rf_results_ = result;
+  } else {
+    ESP_LOGI(TAG, "RF test result: %s", buf);
+    rf_results_ = buf;
+  }
 }
 
 void MeshCoreComponent::restore_rf_test_() {
@@ -2007,7 +2064,9 @@ void MeshCoreComponent::restore_rf_test_() {
   rf_active_ = rf_restore_ = false;
   monitor_peak_ = NAN; monitor_rssi_ = NAN;
   rf_summary_ = "Restored; " + rf_results_;
-  ESP_LOGI(TAG, "RF test restored original frequency/SF/gain; mesh resumed");
+  ESP_LOGI(TAG, "RF test restored original frequency/SF/gain%s; mesh resumed",
+           rf_switch_ab_ ? "/RF-switch" : "");
+  rf_switch_ab_ = false;
 }
 #endif
 
@@ -2025,6 +2084,7 @@ bool MeshCoreComponent::service_rf_test_() {
     if (irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_HEADER_VALID |
                RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED)) return false;
     rf_original_boost_ = radio_->getRxBoostedGainMode();
+    if (rf_switch_ab_) rf_boost_ = rf_original_boost_;
     rf_active_ = true; rf_requested_ = false;
     radio_wrapper_->rx_test_lock = true;
     if (!apply_rf_test_profile_(rf_sf_, rf_offset_, rf_boost_)) {
@@ -2044,7 +2104,12 @@ bool MeshCoreComponent::service_rf_test_() {
     const float rssi = radio_wrapper_->getLastRSSI(), snr = radio_wrapper_->getLastSNR();
     if (std::isnan(rf_best_rssi_) || rssi > rf_best_rssi_) rf_best_rssi_ = rssi;
     if (std::isnan(rf_best_snr_) || snr > rf_best_snr_) rf_best_snr_ = snr;
-    ESP_LOGI(TAG, "RF test packet: SF%d %+d kHz len=%d RSSI=%.1f SNR=%.1f", rf_sf_, rf_offset_, len, (double)rssi, (double)snr);
+    if (rf_switch_ab_) {
+      ESP_LOGI(TAG, "RF switch %s packet: len=%d RSSI=%.1f SNR=%.1f",
+               rf_step_ == 0 ? "A configured" : "B alternate", len, (double)rssi, (double)snr);
+    } else {
+      ESP_LOGI(TAG, "RF test packet: SF%d %+d kHz len=%d RSSI=%.1f SNR=%.1f", rf_sf_, rf_offset_, len, (double)rssi, (double)snr);
+    }
   }
   // Let upstream expire stale activity IRQs; no channel scan or TX.
   radio_wrapper_->isReceivingPacket();
@@ -2052,7 +2117,11 @@ bool MeshCoreComponent::service_rf_test_() {
   if (millis() - rf_step_ms_ >= duration) {
     finish_rf_test_step_();
     static const int offsets[] = {0,-5,5,-10,10,-15,15,-20,20};
-    if (rf_sweep_ && rf_step_ < 8) {
+    if (rf_switch_ab_ && rf_step_ == 0) {
+      ++rf_step_;
+      if (apply_rf_test_profile_(rf_sf_, rf_offset_, rf_boost_, true)) start_rf_test_step_();
+      else { rf_results_ = "Alternate RF switch setup failed"; rf_restore_ = true; rf_restore_ms_ = 0; }
+    } else if (rf_sweep_ && rf_step_ < 8) {
       ++rf_step_; rf_offset_ = offsets[rf_step_];
       if (apply_rf_test_profile_(rf_sf_, rf_offset_, rf_boost_)) start_rf_test_step_();
       else { rf_results_ = "Sweep profile failed"; rf_restore_ = true; rf_restore_ms_ = 0; }
