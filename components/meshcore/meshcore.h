@@ -153,6 +153,7 @@ class EsphomeMesh : public mesh::Mesh {
   /// dedup tables and path-length checks still keep the network sane.
   bool allowPacketForward(const mesh::Packet *packet) override;
   mesh::DispatcherAction onRecvPacket(mesh::Packet *packet) override;
+  void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
   void logTx(mesh::Packet *packet, int len) override;
   void logTxFail(mesh::Packet *packet, int len) override;
   void log_forward_summary_();
@@ -478,6 +479,13 @@ class MeshCoreComponent : public Component {
   int tcp_find_contact_(const uint8_t *key, size_t len) const;
   void tcp_contact_frame_(uint8_t code, const TcpContact &contact);
   void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon);
+  struct TcpAdvertPath { uint8_t key[32]{}, path[MAX_PATH_SIZE]{}, path_len{0}; uint32_t received{0}, seen_ms{0}; };
+  std::vector<TcpAdvertPath> tcp_advert_paths_;
+  void tcp_note_advert_path_(const mesh::Identity &id, const mesh::Packet *packet);
+  struct PendingGuest { uint8_t key[32]{}; uint32_t tag{0}, started{0}; };
+  std::vector<PendingGuest> tcp_guests_;
+  uint32_t tcp_guest_last_send_{0}, guest_reply_ms_{0};
+  bool tcp_guest_response_(const uint8_t *key, uint8_t type, const uint8_t *data, size_t len);
   void tcp_peer_data_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t type, const uint8_t *data, size_t len);
   bool tcp_peer_path_(mesh::Packet *packet, int index, const uint8_t *secret, uint8_t *path, uint8_t path_len, uint8_t extra_type, uint8_t *extra, size_t extra_len);
   void tcp_ack_(mesh::Packet *packet, uint32_t ack);
@@ -544,7 +552,7 @@ class MeshCoreComponent : public Component {
    struct DiscoveryResult { uint8_t key[32]; uint8_t key_len, type; int16_t rssi; int8_t local_snr, remote_snr; };
    std::vector<DiscoveryResult> discovery_results_;
    bool discovery_active_{false}, discovery_started_{false}, discovery_from_app_{false}, discovery_replied_{false};
-   uint32_t discovery_started_ms_{0}, discovery_reply_ms_{0}, discovery_tag_{0};
+   uint32_t discovery_started_ms_{0}, discovery_reply_ms_{0}, discovery_tag_{0}, discovery_mod_ts_{0};
    uint8_t discovery_filter_{0};
    bool start_discovery_(const uint8_t *payload, size_t len, bool from_app);
    void receive_control_(mesh::Packet *packet);
