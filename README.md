@@ -73,7 +73,7 @@ meshcore:
     - name: Public
 ```
 
-For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen_pin` and `txen_pin`, disable `dio2_as_rf_switch`, and set `rf_switch_inverted` only if the hardware requires swapped assignments. Both pins are low at idle. Verify the module polarity and TCXO voltage against its revision; never transmit without an antenna. SX127x uses DIO0 instead of BUSY and optional DIO1; see [examples/sx1276.yaml](examples/sx1276.yaml). Match the local network's frequency/BW/SF/CR rather than assuming the example is correct in every region.
+For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen_pin` and `txen_pin`, disable `dio2_as_rf_switch`, and set `rf_switch_inverted` only if the hardware requires swapped assignments. Both pins are low at idle. On the tested Waveshare Core1262-868M, the normal mapping (`rf_switch_inverted: false`, RXEN HIGH/TXEN LOW in RX) improved received RSSI by 35.7 dB compared with the swapped mapping and enabled reception of public MeshCore channel messages. This is hardware-specific evidence; TX and other revisions require separate validation. Verify the module polarity and TCXO voltage against its revision; never transmit without an antenna. SX127x uses DIO0 instead of BUSY and optional DIO1; see [examples/sx1276.yaml](examples/sx1276.yaml). Match the local network's frequency/BW/SF/CR rather than assuming the example is correct in every region.
 
 ## Configuration
 
