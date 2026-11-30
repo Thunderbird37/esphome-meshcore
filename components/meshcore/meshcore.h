@@ -109,6 +109,8 @@ class MonitorSX1262Wrapper : public CustomSX1262Wrapper {
  public:
   MonitorSX1262Wrapper(MonitorSX1262 &radio, mesh::MainBoard &board)
       : CustomSX1262Wrapper(radio, board), monitor_(radio) {}
+  // Expose the inherited standby/state transition only on this test wrapper.
+  using RadioLibWrapper::idle;
   bool startSendRaw(const uint8_t *data, int len) override {
     monitor_.observe_rx = false;
     return CustomSX1262Wrapper::startSendRaw(data, len);
