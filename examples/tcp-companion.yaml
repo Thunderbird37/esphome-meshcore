@@ -231,12 +231,12 @@ button:
     name: Start RF Profile Test 2 min
     on_press:
       - lambda: |-
-          id(mesh_hub).request_rf_test(id(rf_test_sf).state == "SF7" ? 7 : 8, (int) id(rf_test_offset).state, id(rf_test_boost).state);
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, (int) id(rf_test_offset).state, id(rf_test_boost).state);
   - platform: template
     name: Start RF Sweep
     on_press:
       - lambda: |-
-          id(mesh_hub).request_rf_test(id(rf_test_sf).state == "SF7" ? 7 : 8, 0, id(rf_test_boost).state, true);
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, 0, id(rf_test_boost).state, true);
   - platform: template
     name: Stop RF Test
     on_press:
