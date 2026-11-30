@@ -74,6 +74,7 @@ class MonitorSX1262 : public DiagnosticRadio<CustomSX1262> {
   using DiagnosticRadio<CustomSX1262>::DiagnosticRadio;
   uint32_t irq_counts[6]{};
   bool observe_rx{false};
+  bool reference_mode{false};
   uint32_t seen_irq{0};
   uint32_t getIrqFlags() override {
     const uint32_t flags = CustomSX1262::getIrqFlags();
@@ -95,6 +96,7 @@ class MonitorSX1262 : public DiagnosticRadio<CustomSX1262> {
   int16_t startReceive() override {
     observe_rx = false;
     seen_irq = 0;
+    if (reference_mode) return DiagnosticRadio<CustomSX1262>::startReceive();
     const int16_t status = SX1262::startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF,
       RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED) |
       (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID), RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
@@ -373,6 +375,11 @@ class MeshCoreComponent : public Component {
 
   /// Public wrapper called from YAML actions to trigger a manual self-advert.
   void send_self_advert() { this->send_self_advert_(); }
+  // Explicit manual tests; normal scheduled advertisements remain unchanged.
+  bool test_advert(bool flood, const std::string &scope = "");
+  // SX1262 test mode is RAM-only, expires after 10 minutes, no RF retuning.
+  bool request_radio_reference(bool enabled);
+  bool radio_reference_active() const { return reference_active_; }
 
   /// Send `text` on the channel matching `channel_name`. Returns false
   /// if the mesh isn't ready, the channel name is not in the configured
@@ -396,6 +403,9 @@ class MeshCoreComponent : public Component {
  protected:
   void start_mesh_();
   void poll_radio_monitor_();
+  void update_radio_reference_();
+  bool reference_requested_{false}, reference_active_{false};
+  uint32_t reference_started_ms_{0};
   void publish_radio_registers_();
   uint32_t monitor_irq_ms_{0}, monitor_rssi_ms_{0}, monitor_publish_ms_{0};
   float monitor_rssi_{NAN}, monitor_peak_{NAN};
@@ -403,7 +413,7 @@ class MeshCoreComponent : public Component {
   bool startup_pending_{false};
   bool load_or_create_identity_();
   void on_battery_sample_();
-  bool send_self_advert_(bool flood = true);
+  bool send_self_advert_(bool flood = true, const TransportKey *scope = nullptr);
   void tcp_loop_();
   void tcp_close_client_();
   void tcp_close_();
