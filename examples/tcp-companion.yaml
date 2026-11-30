@@ -156,7 +156,37 @@ text_sensor:
       name: Mesh Discovery Summary
     radio_registers:
       name: Mesh Radio Registers
+  - platform: template
+    name: RF Test Summary
+    lambda: return id(mesh_hub).rf_test_summary();
+    update_interval: 5s
+select:
+  - platform: template
+    name: RF Test SF
+    id: rf_test_sf
+    optimistic: true
+    restore_value: false
+    initial_option: "SF8"
+    options:
+      - "SF7"
+      - "SF8"
+number:
+  - platform: template
+    name: RF Test Offset
+    id: rf_test_offset
+    unit_of_measurement: kHz
+    min_value: -20
+    max_value: 20
+    step: 1
+    optimistic: true
+    restore_value: false
+    initial_value: 0
 switch:
+  - platform: template
+    name: RF Test RX Boost
+    id: rf_test_boost
+    optimistic: true
+    restore_mode: ALWAYS_ON
   - platform: template
     name: Mesh Forwarding
     restore_mode: ALWAYS_ON
@@ -176,3 +206,50 @@ button:
     on_press:
       - meshcore.send_self_advert:
           id: mesh_hub
+  - platform: template
+    name: Test Zero-Hop Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(false);
+  - platform: template
+    name: Test Unscoped Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true);
+  - platform: template
+    name: Test de-mitte Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true, "de-mitte");
+  - platform: template
+    name: Start Reference RX 10 min
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(true);
+  - platform: template
+    name: Stop Reference RX
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(false);
+
+  - platform: template
+    name: Start RF Profile Test 2 min
+    on_press:
+      - lambda: |-
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, (int) id(rf_test_offset).state, id(rf_test_boost).state);
+  - platform: template
+    name: Start RF Sweep
+    on_press:
+      - lambda: |-
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, 0, id(rf_test_boost).state, true);
+  - platform: template
+    name: Start RF Switch AB Test
+    on_press:
+      - lambda: id(mesh_hub).request_rf_switch_ab_test();
+  - platform: template
+    name: Stop RF Test
+    on_press:
+      - lambda: id(mesh_hub).stop_rf_test();
+
+binary_sensor:
+  - platform: template
+    name: RF Test Active
+    lambda: return id(mesh_hub).rf_test_active();
+  - platform: template
+    name: Reference RX Active
+    lambda: return id(mesh_hub).radio_reference_active();
