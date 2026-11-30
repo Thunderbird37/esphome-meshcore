@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <esp_timer.h>
 
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
@@ -34,11 +35,27 @@
 #endif
 
 #include "esphome/core/preferences.h"
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
 
 namespace esphome {
 namespace meshcore {
 
 class MeshCoreComponent;
+
+// Independent mesh clock; RF traffic must not modify ESPHome's wall clock.
+class StationRTCClock : public mesh::RTCClock {
+ public:
+  uint32_t getCurrentTime() override {
+    return epoch_ + static_cast<uint32_t>((esp_timer_get_time() - started_us_) / 1000000LL);
+  }
+  void setCurrentTime(uint32_t ts) override { epoch_ = ts; started_us_ = esp_timer_get_time(); }
+  void resetTrusted(uint32_t ts) { *this = StationRTCClock{}; setCurrentTime(ts); }
+ private:
+  uint32_t epoch_{1715770351U};
+  int64_t started_us_{0};
+};
 
 // Observe actual RadioLib return values without changing RX behavior.
 struct RadioRxDiagnostics {
@@ -415,6 +432,10 @@ class MeshCoreComponent : public Component {
   /// MIN_MESH_TIME_BUMP_SEC newer than the current local time, which
   /// keeps small jitter from constantly re-writing NVS.
   void bump_rtc_from_mesh(uint32_t mesh_timestamp);
+  void set_build_epoch(uint32_t ts) { build_epoch_ = ts; }
+#ifdef USE_TIME
+  void set_time_source(time::RealTimeClock *source) { time_source_ = source; }
+#endif
   void on_message_received(const std::string &channel, const std::string &payload, float rssi, float snr);
   const std::vector<ChannelDetails> &channels() const { return this->channels_; }
 
@@ -599,7 +620,14 @@ class MeshCoreComponent : public Component {
   // MeshCore stack components. Heap-allocated for ones whose constructors
   // need values not available at component construction time.
   ESP32Board board_;
-  ESP32RTCClock rtc_clock_;
+  StationRTCClock rtc_clock_;
+  uint32_t build_epoch_{1715770351U}, last_time_save_{0}, last_clock_poll_ms_{0};
+  bool trusted_clock_{false}, clock_from_source_{false};
+  void sync_trusted_clock_(uint32_t ts, bool from_source);
+  void poll_clock_();
+#ifdef USE_TIME
+  time::RealTimeClock *time_source_{nullptr};
+#endif
   ArduinoMillis ms_clock_;
   StdRNG rng_;
   SimpleMeshTables tables_;

@@ -47,7 +47,7 @@ static constexpr uint32_t MESH_TIME_FLOOR = 1704067200U;
 // Minimum delta in seconds between the incoming timestamp and the
 // current RTC before we bother bumping. Keeps small jitter from
 // constantly re-writing NVS as adverts arrive.
-static constexpr uint32_t MIN_MESH_TIME_BUMP_SEC = 60;
+// RF timestamps are intentionally not used to adjust the station clock.
 
 void RadioRxDiagnostics::record(int16_t error, bool starting) {
   if (error == RADIOLIB_ERR_NONE) return;
@@ -90,7 +90,7 @@ void MeshCoreComponent::start_mesh_() {
   ESP_LOGCONFIG(TAG, "Setting up MeshCore hub '%s'...", this->node_name_.c_str());
 
   this->board_.begin();
-  this->rtc_clock_.begin();
+  this->rtc_clock_.setCurrentTime(build_epoch_);
 
   // Construct the concrete radio. The Module(...) constructor takes
   // different signal pins for the two families:
@@ -204,23 +204,13 @@ void MeshCoreComponent::start_mesh_() {
     return;
   }
 
-  // Restore any previously mesh-learned timestamp from NVS so we don't
-  // start from MeshCore's 2024 baseline on every boot. Cheap, fixed
-  // 32-bit blob keyed off the node name (so two nodes flashed onto the
-  // same board don't share state).
-  this->mesh_time_pref_ = global_preferences->make_preference<uint32_t>(
-      fnv1_hash(std::string("meshcore.mesh_time.") + this->node_name_));
+  // Do not import the old, unauthenticated mesh-learned timestamp.
+  mesh_time_pref_ = global_preferences->make_preference<uint32_t>(
+      fnv1_hash(std::string("meshcore.trusted_time.v2.") + node_name_));
   uint32_t saved_ts = 0;
-  if (this->mesh_time_pref_.load(&saved_ts) && saved_ts >= MESH_TIME_FLOOR) {
-    const uint32_t current_ts = this->rtc_clock_.getCurrentTime();
-    if (current_ts < saved_ts) {
-      this->rtc_clock_.setCurrentTime(saved_ts);
-      this->mesh_time_synced_ = true;
-      ESP_LOGCONFIG(TAG, "RTC restored from NVS (was behind): %u", (unsigned) saved_ts);
-    } else {
-      this->mesh_time_synced_ = true;
-      ESP_LOGCONFIG(TAG, "RTC preserved (already ahead of NVS): %u (NVS was %u)", (unsigned) current_ts, (unsigned) saved_ts);
-    }
+  if (mesh_time_pref_.load(&saved_ts) && saved_ts >= build_epoch_) {
+    rtc_clock_.setCurrentTime(saved_ts);
+    last_time_save_ = saved_ts;
   }
 
   // Decode any channels declared in YAML now that hashing helpers are
@@ -249,6 +239,7 @@ void MeshCoreComponent::start_mesh_() {
   this->pending_channels_.shrink_to_fit();
   tcp_yaml_channels_ = channels_.size();
   if (!tcp_allowed_client_.empty()) { tcp_load_channels_(); tcp_load_contacts_(); tcp_load_messages_(); }
+  poll_clock_();
 
   if (remote_enabled()) {
     remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + node_name_));
@@ -287,6 +278,7 @@ void MeshCoreComponent::loop() {
     this->rtc_clock_.tick();
     return;
   }
+  this->poll_clock_();
   this->update_radio_reference_();
   this->poll_radio_monitor_();
   this->mesh_->loop();
@@ -363,9 +355,8 @@ void MeshCoreComponent::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  RTC time: %u (%s)",
                 (unsigned) this->rtc_clock_.getCurrentTime(),
-                this->mesh_time_synced_
-                    ? "synced from mesh"
-                    : "baseline (waiting for advert)");
+                trusted_clock_ ? (clock_from_source_ ? "ESPHome time source" : "allowed app")
+                    : "build / last trusted time, awaiting sync");
   ESP_LOGCONFIG(TAG, "  Mesh ready: %s", YESNO(this->ready_));
 }
 
@@ -1104,7 +1095,9 @@ void MeshCoreComponent::tcp_note_contact_(const mesh::Identity &id, uint8_t type
     memcpy(tcp_contacts_[idx].key, id.pub_key, 32);
   }
   auto &ct = tcp_contacts_[idx];
-  if (!fresh && ts <= ct.advert_ts) return;
+  const uint32_t now = rtc_clock_.getCurrentTime();
+  // A peer that has corrected a previously future-dated advert may update.
+  if (!fresh && ts <= ct.advert_ts && !(trusted_clock_ && ct.advert_ts > now + 300U && ts <= now + 300U)) return;
   ct.type = type; ct.advert_ts = ts; ct.lat = lat; ct.lon = lon;
   memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name, n);
   ct.lastmod = rtc_clock_.getCurrentTimeUnique();
@@ -1406,9 +1399,8 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
     case 6: {
       if (len < 5) { err(6); break; }
       uint32_t ts; memcpy(&ts, data + 1, 4);
-      uint32_t now = rtc_clock_.getCurrentTime();
-      if (ts < MESH_TIME_FLOOR || (ts < now && now - ts > 60)) { err(6); break; }
-      if (ts > now) rtc_clock_.setCurrentTime(ts);
+      if (ts < MESH_TIME_FLOOR) { err(6); break; }
+      if (!clock_from_source_) sync_trusted_clock_(ts, false);
       ok(); break;
     }
     case 8: { // App onboarding confirms the advertised name.
@@ -1766,24 +1758,41 @@ void MeshCoreComponent::on_battery_sample_() {
 }
 
 void MeshCoreComponent::bump_rtc_from_mesh(uint32_t mesh_timestamp) {
-  if (mesh_timestamp < MESH_TIME_FLOOR) {
-    return;  // not plausible "real world" time, ignore
-  }
-  const uint32_t now = this->rtc_clock_.getCurrentTime();
-  if (mesh_timestamp <= now + MIN_MESH_TIME_BUMP_SEC) {
-    return;  // already current enough
-  }
-  this->rtc_clock_.setCurrentTime(mesh_timestamp);
-  this->mesh_time_synced_ = true;
-  ESP_LOGD(TAG, "rtc bumped from mesh: %u -> %u (+%u s)",
-           (unsigned) now, (unsigned) mesh_timestamp,
-           (unsigned) (mesh_timestamp - now));
+  // A signed advert proves its identity, not its clock. Never adopt RF time.
+  (void) mesh_timestamp;
+}
 
-  // Persist to NVS so we don't fall back to the hard-coded baseline on
-  // the next boot. Cheap because the >60s guard keeps writes rare.
-  uint32_t blob = mesh_timestamp;
-  this->mesh_time_pref_.save(&blob);
-  global_preferences->sync();
+void MeshCoreComponent::sync_trusted_clock_(uint32_t ts, bool from_source) {
+  if (ts < MESH_TIME_FLOOR) return;
+  const uint32_t old = rtc_clock_.getCurrentTime();
+  const bool first = !trusted_clock_;
+  const bool backwards = old > ts && old - ts > 60U;
+  if (first || backwards) rtc_clock_.resetTrusted(ts);
+  else if (ts > old + 2U || old > ts + 2U) rtc_clock_.setCurrentTime(ts);
+  trusted_clock_ = mesh_time_synced_ = true;
+  clock_from_source_ = from_source;
+  bool changed = false;
+  // Repair LOCAL contact update times poisoned by earlier firmware. Keep
+  // the peer's advertised timestamp separate, and do not reset RF ACL replay state.
+  for (auto &ct : tcp_contacts_) {
+    if (ct.lastmod > ts + 60U) { ct.lastmod = ts; changed = true; }
+  }
+  if (changed) tcp_contacts_changed_();
+  if (first || backwards) ESP_LOGI(TAG, "Mesh RTC synchronized by %s: %u -> %u", from_source ? "ESPHome time" : "allowed app", (unsigned)old, (unsigned)ts);
+  if (!last_time_save_ || backwards || ts > last_time_save_ + 3600U) {
+    if (mesh_time_pref_.save(&ts) && global_preferences->sync()) last_time_save_ = ts;
+  }
+}
+
+void MeshCoreComponent::poll_clock_() {
+#ifdef USE_TIME
+  if (!time_source_) return;
+  const uint32_t now = millis();
+  if (last_clock_poll_ms_ && now - last_clock_poll_ms_ < 30000U) return;
+  last_clock_poll_ms_ = now;
+  const auto t = time_source_->now();
+  if (t.is_valid()) sync_trusted_clock_(static_cast<uint32_t>(t.timestamp), true);
+#endif
 }
 
 bool MeshCoreComponent::test_advert(bool flood, const std::string &scope_name) {

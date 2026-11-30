@@ -15,11 +15,12 @@ import re
 import ipaddress
 import hashlib
 import base64
+import time as pytime
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation, pins
-from esphome.components import sensor
+from esphome.components import sensor, time
 from esphome.core import CORE
 from esphome.const import (
     CONF_CS_PIN,
@@ -435,6 +436,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BATTERY_PIN): pins.internal_gpio_input_pin_number,
             cv.Optional(CONF_PRIVATE_KEY): _validate_identity_hex,
             cv.Optional(CONF_CHANNELS, default=[]): cv.ensure_list(CHANNEL_SCHEMA),
+            cv.Optional("time_id"): cv.use_id(time.RealTimeClock),
             cv.Optional(CONF_GPS_LATITUDE): cv.float_range(min=-90, max=90),
             cv.Optional(CONF_GPS_LONGITUDE): cv.float_range(min=-180, max=180),
             cv.Optional(CONF_FIRMWARE_VERSION): cv.string_strict,
@@ -463,6 +465,9 @@ async def to_code(config):
     await cg.register_component(var, config)
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
+    cg.add(var.set_build_epoch(int(pytime.time())))
+    if "time_id" in config:
+        cg.add(var.set_time_source(await cg.get_variable(config["time_id"])))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
     cg.add(var.set_path_hash_size(config.get(CONF_PATH_HASH_SIZE, 2 if config[CONF_ROLE] == "repeater" else 1)))
     if tcp := config.get(CONF_TCP_COMPANION):
