@@ -17,7 +17,7 @@ An ESPHome external component for running a [MeshCore](https://github.com/meshco
 | Contacts and direct messages | Bounded 32-contact store, signed-advert discovery, direct/flood chat and ACK handling; experimental |
 | Repeater management | Password-authenticated read-only inbound status/telemetry/neighbor requests; outbound login/status and repeater CLI frames; experimental |
 | Weather telemetry | Optional existing ESPHome sensor IDs, CayenneLPP local and authenticated remote requests |
-| Inbox | Bounded RAM queues, optional flash snapshot of up to 16 unread messages |
+| Inbox | 128 shared unread messages, optional compact NVS snapshot (up to 128, space permitting) |
 | HA diagnostics | Packet/airtime counters, noise floor, direct repeater count and summary |
 
 No BLE Companion interface, full upstream Companion command set, room-server implementation, persistent full chat history, or global topology map. Incoming remote administration is read-only: no remote reboot/configuration/CLI execution. TCP protocol level 8 is advertised for supported commands; not full upstream v13 compatibility.
@@ -97,7 +97,7 @@ For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen
 | `advert_interval` | Legacy alias for the flood interval; do not combine with `flood_advert_interval` |
 | `flood_max`, `flood_max_unscoped`, `flood_max_advert` | 16, 5, 5; 0–63 hops; zero disables that class |
 | `regions` | []: no scoped flood transit; allowlist public region names |
-| `channels` | List of name, optional key and optional scope |
+| `channels` | Optional list of YAML-owned channels (name, optional key and scope). Omit for app-only management with TCP channel edits enabled. |
 | `gps_latitude`, `gps_longitude` | Optional public advert coordinates; omit for no location |
 | `remote_password` | Optional read-only repeater login secret; official clients commonly limit passwords to 15 characters, use random 12–15 printable ASCII characters without spaces |
 | `tcp_companion` | Optional block; disabled unless configured |
@@ -158,10 +158,12 @@ Connect a supported MeshCore app using the ESP's LAN IPv4 address and TCP port 5
 
 **Security:** Native Companion TCP carries channel keys, chat and remote login passwords without transport encryption or cryptographic client authentication. The IPv4 allowlist is not a substitute for authentication. Never expose the port to the Internet, guest Wi-Fi or a shared/untrusted network; use a restrictive firewall and a trusted VPN for remote access. Enable only if needed. See [SECURITY.md](SECURITY.md).
 
-- App slot 0 is reserved for Public; remaining YAML channels start at 1 in YAML order, regardless of Public's position in YAML. HA's implicit default remains the first YAML channel.
+- App slot 0 is reserved for Public; remaining YAML channels start at 1 in YAML order, regardless of Public's position in YAML. HA's implicit default is the first active channel (YAML first, otherwise app slot order). Use an explicit channel name for private HA automations.
+- For fully app-managed channels, omit `channels:` (or set `channels: []`) and keep `tcp_companion.allow_channel_edits: true`. With no stored slot 0, the standard Public channel is offered automatically; an explicitly deleted Public slot remains empty across reboot. App-created channels are stored in NVS and survive restart/OTA. Region allowlists and radio settings remain YAML-owned.
+- Migration from YAML-owned channels is manual: save existing names and private keys securely before removing the YAML list, then recreate the channels in the app, using the same keys for private channels. Previously stored dynamic slots may reappear. Unread messages for removed/reassigned channels may be discarded, so synchronize the inbox first. No automatic transfer of old YAML channel keys into NVS occurs.
 - 16 total slots. YAML-owned slots cannot be overwritten or deleted by the app. App-owned slots can be created, edited and cleared if `allow_channel_edits` is true (default), and are stored in NVS. If a YAML slot later occupies a dynamic slot, YAML wins. Reordering YAML can change slot numbers; resync the app.
 - Contacts learned from valid adverts or entered by the app are limited to 32 and stored in NVS. Full contact tables reject new entries; remove unused contacts in the app.
-- Channel and direct chat each have bounded 16-entry RAM queues. With `persist_messages: true`, up to 16 unread entries combined are snapshotted in flash after a short delay. It is an offline inbox, not a full conversation archive. Power loss before a save, a disconnected socket after queueing, or full storage can lose messages. No remote CLI responses are persisted. Private messages and keys may reside unencrypted in device flash.
+- Channel and direct chat share a bounded 128-entry RAM inbox. On overflow the oldest channel message is discarded first; channel traffic cannot evict direct messages, and a new direct message evicts the oldest direct message only if no channel message is queued. With `persist_messages: true`, a compact variable-length NVS snapshot stores up to 128 unread messages after 30 seconds (and at orderly shutdown). Old 16-entry snapshots are imported once when no v3 snapshot exists. On smaller/full NVS partitions fewer messages may fit in flash; a warning reports the saved count, and remaining messages stay in RAM. No partition changes or NVS erase are performed. Failed writes retry after 60 seconds. It is an offline inbox, not a full conversation archive. Power loss before a save, a disconnected socket after queueing, or full storage can lose messages. No remote CLI responses are persisted. Private messages and keys may reside unencrypted in device flash.
 - App scope selection only accepts configured region keys; the temporary override clears on disconnect, the default app scope lasts until restart. A fixed YAML channel scope cannot be overridden.
 - Outgoing login/status/CLI operations for discovered repeaters are experimental. Remote server logins to this device are separate, password-protected, one read-only session and expire after 30 minutes of inactivity. They support status, telemetry, neighbor list and owner info (unscoped only). Neither contact discovery nor TCP client permissions grant inbound RF admin rights.
 

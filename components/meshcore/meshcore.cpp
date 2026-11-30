@@ -17,6 +17,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <algorithm>
+#include <cstddef>
+#include <nvs.h>
 
 namespace esphome {
 namespace meshcore {
@@ -291,7 +293,7 @@ void MeshCoreComponent::loop() {
   this->rtc_clock_.tick();
   this->tcp_loop_();
   if (tcp_contacts_dirty_ && millis() - tcp_contacts_dirty_ms_ >= 30000U) tcp_save_contacts_();
-  if (tcp_messages_dirty_ && millis() - tcp_messages_dirty_ms_ >= 5000U) tcp_save_messages_();
+  if (tcp_messages_dirty_ && millis() - tcp_messages_dirty_ms_ >= (tcp_messages_retry_ ? 60000U : 30000U)) tcp_save_messages_();
 
   const uint32_t now = millis();
   if (discovery_active_ && now - discovery_started_ms_ >= 60000U) { discovery_active_ = false; publish_discovery_(); }
@@ -342,6 +344,7 @@ void MeshCoreComponent::dump_config() {
   }
 #endif
   ESP_LOGCONFIG(TAG, "  Channels configured: %u", (unsigned) this->channels_.size());
+  if (!tcp_allowed_client_.empty()) ESP_LOGCONFIG(TAG, "  TCP offline inbox: %u shared entries, flash persistence %s", (unsigned) TCP_INBOX_LIMIT, tcp_persist_messages_ ? "enabled" : "disabled");
   ESP_LOGCONFIG(TAG, "  Role: %s", this->repeater_ ? "repeater" : "companion");
   if (this->repeater_) {
     ESP_LOGCONFIG(TAG, "  Flood limits: all=%u unscoped=%u advert=%u; regions=%u", flood_max_, flood_max_unscoped_, flood_max_advert_, (unsigned) region_keys_.size());
@@ -519,10 +522,18 @@ void MeshCoreComponent::tcp_load_channels_() {
     if (tcp_channel_at_(slot)) continue;
     auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + node_name_ + "." + std::to_string(slot)));
     StoredChannel rec{};
-    if (!pref.load(&rec) || rec.version != 1 || !memchr(rec.name, 0, sizeof(rec.name)) || !rec.name[0]) continue;
+    const uint8_t public_key[16]{0x8b,0x33,0x87,0xe9,0xc5,0xcd,0xea,0x6a,0xc9,0xe5,0xed,0xba,0xa1,0x15,0xcd,0x72};
+    if (!pref.load(&rec)) {
+      // App-only configuration: offer the standard Public channel on first boot.
+      // An explicitly saved empty slot is a tombstone; never recreate it here.
+      if (slot != 0 || tcp_yaml_channels_ != 0) continue;
+      rec.version = 1;
+      memcpy(rec.name, "Public", sizeof("Public"));
+      memcpy(rec.key, public_key, sizeof(rec.key));
+    }
+    if (rec.version != 1 || !memchr(rec.name, 0, sizeof(rec.name)) || !rec.name[0]) continue;
     if (!valid_chat_text(rec.name)) continue;
     if ((slot == 0) != (strcmp(rec.name, "Public") == 0)) continue;
-    const uint8_t public_key[16]{0x8b,0x33,0x87,0xe9,0xc5,0xcd,0xea,0x6a,0xc9,0xe5,0xed,0xba,0xa1,0x15,0xcd,0x72};
     if (slot == 0 && memcmp(rec.key, public_key, 16) != 0) continue;
     bool duplicate = false;
     for (const auto &ch : channels_) if (strcmp(ch.name, rec.name) == 0 || memcmp(ch.channel.secret, rec.key, 16) == 0) duplicate = true;
@@ -581,7 +592,7 @@ void MeshCoreComponent::queue_tcp_chat(const std::string &channel, const std::st
   if (tcp_allowed_client_.empty() || payload.empty() || payload.size() > 160 || !valid_chat_text(payload)) return;
   const int slot = tcp_slot_for_(channel);
   if (slot < 0) return;
-  if (tcp_inbox_.size() >= 16) tcp_inbox_.erase(tcp_inbox_.begin());
+  if (!tcp_inbox_make_room_(false)) return;
   tcp_inbox_.push_back(TcpChat{static_cast<uint8_t>(slot), path, snr, timestamp, payload});
   tcp_messages_changed_();
   if (tcp_started_) { const uint8_t waiting = 0x83; tcp_frame_(&waiting, 1); }
@@ -698,48 +709,168 @@ void MeshCoreComponent::tcp_messages_changed_() {
   tcp_messages_dirty_ = true;
 }
 
+// One shared bounded inbox. Keep direct traffic ahead of public chat.
+bool MeshCoreComponent::tcp_inbox_make_room_(bool direct) {
+  if (tcp_inbox_.size() + tcp_direct_inbox_.size() < TCP_INBOX_LIMIT) return true;
+  if (!tcp_inbox_.empty()) {
+    tcp_inbox_.erase(tcp_inbox_.begin());
+    return true;
+  }
+  if (!direct) return false;
+  tcp_direct_inbox_.erase(tcp_direct_inbox_.begin());
+  return true;
+}
+
+void MeshCoreComponent::tcp_restore_message_(const StoredMessage &m) {
+  if (!memchr(m.text, 0, sizeof(m.text)) || !m.text[0] || !valid_chat_text(m.text)) return;
+  if (m.direct == 1) {
+    if (tcp_find_contact_(m.identity, 32) < 0 || strlen(m.text) > 158 || m.type != TXT_TYPE_PLAIN) return;
+    if (!tcp_inbox_make_room_(true)) return;
+    TcpDirect msg{}; memcpy(msg.key, m.identity, 32); msg.path = m.path; msg.type = m.type; msg.snr = m.snr; msg.timestamp = m.timestamp; msg.text = m.text;
+    tcp_direct_inbox_.push_back(std::move(msg));
+  } else if (m.direct == 0) {
+    const auto *ch = tcp_channel_at_(m.channel);
+    uint8_t fingerprint[8]; if (!ch) return;
+    tcp_channel_fingerprint_(*ch, fingerprint);
+    if (memcmp(fingerprint, m.identity, 8) != 0 || !tcp_inbox_make_room_(false)) return;
+    tcp_inbox_.push_back(TcpChat{m.channel, m.path, m.snr, m.timestamp, m.text});
+  }
+}
+
 void MeshCoreComponent::tcp_load_messages_() {
   if (!tcp_persist_messages_) return;
-  tcp_messages_pref_ = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v2." + node_name_));
-  std::unique_ptr<StoredMessages> rec(new StoredMessages{});
-  if (!tcp_messages_pref_.load(rec.get()) || rec->version != 1 || rec->count > 16) return;
-  for (size_t i = 0; i < rec->count; ++i) {
-    const auto &m = rec->messages[i];
-    if (!memchr(m.text, 0, sizeof(m.text)) || !m.text[0] || !valid_chat_text(m.text)) continue;
-    if (m.direct) {
-      if (tcp_find_contact_(m.identity, 32) < 0 || strlen(m.text) > 158 || m.type != TXT_TYPE_PLAIN) continue;
-      TcpDirect msg{}; memcpy(msg.key, m.identity, 32); msg.path = m.path; msg.type = m.type; msg.snr = m.snr; msg.timestamp = m.timestamp; msg.text = m.text;
-      tcp_direct_inbox_.push_back(std::move(msg));
-    } else {
-      const auto *ch = tcp_channel_at_(m.channel);
-      uint8_t fingerprint[8]; if (!ch) continue;
-      tcp_channel_fingerprint_(*ch, fingerprint);
-      if (memcmp(fingerprint, m.identity, 8) != 0) continue;
-      tcp_inbox_.push_back(TcpChat{m.channel, m.path, m.snr, m.timestamp, m.text});
+  // Compact v3 NVS blob: version/count, then fixed metadata + NUL-terminated text.
+  // Use native NVS variable-length blobs rather than a fixed 26 KB preference.
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + node_name_));
+  constexpr size_t meta = offsetof(StoredMessage, text);
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open("meshcore", NVS_READONLY, &handle);
+  if (err == ESP_OK) {
+    size_t len = 0;
+    err = nvs_get_blob(handle, key.c_str(), nullptr, &len);
+    if (err == ESP_OK) {
+      if (len < 8 || len > 8 + TCP_INBOX_LIMIT * (meta + sizeof(StoredMessage::text))) {
+        nvs_close(handle);
+        ESP_LOGW(TAG, "Invalid TCP inbox snapshot size");
+        return;
+      }
+      std::vector<uint8_t> data(len);
+      err = nvs_get_blob(handle, key.c_str(), data.data(), &len);
+      nvs_close(handle);
+      if (err != ESP_OK || len != data.size()) { ESP_LOGW(TAG, "TCP inbox read failed (%d)", (int) err); return; }
+      uint32_t version, count;
+      memcpy(&version, data.data(), 4); memcpy(&count, data.data() + 4, 4);
+      if (version != 3 || count > TCP_INBOX_LIMIT) { ESP_LOGW(TAG, "Invalid TCP inbox snapshot header"); return; }
+      // Validate the entire record stream before restoring any entries.
+      size_t pos = 8;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (len - pos <= meta) { ESP_LOGW(TAG, "Truncated TCP inbox snapshot"); return; }
+        pos += meta;
+        const auto *nul = static_cast<const uint8_t *>(memchr(data.data() + pos, 0, std::min<size_t>(161, len - pos)));
+        if (!nul) { ESP_LOGW(TAG, "Invalid TCP inbox text length"); return; }
+        pos = static_cast<size_t>(nul - data.data()) + 1;
+      }
+      if (pos != len) { ESP_LOGW(TAG, "Invalid TCP inbox trailing data"); return; }
+      pos = 8;
+      for (uint32_t i = 0; i < count; ++i) {
+        StoredMessage m{};
+        memcpy(&m, data.data() + pos, meta); pos += meta;
+        const size_t n = strlen(reinterpret_cast<const char *>(data.data() + pos)) + 1;
+        memcpy(m.text, data.data() + pos, n); pos += n;
+        tcp_restore_message_(m);
+      }
+      ESP_LOGI(TAG, "TCP inbox restored: %u messages", (unsigned) (tcp_inbox_.size() + tcp_direct_inbox_.size()));
+      return;
     }
+    nvs_close(handle);
   }
+  if (err != ESP_ERR_NVS_NOT_FOUND) { ESP_LOGW(TAG, "TCP inbox open/read failed (%d)", (int) err); return; }
+
+  // First boot after upgrade: import the old fixed-size preference, without
+  // deleting it. A valid v3 snapshot (including an empty one) always wins.
+  auto legacy = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v2." + node_name_));
+  std::unique_ptr<StoredMessages> rec(new StoredMessages{});
+  if (!legacy.load(rec.get()) || rec->version != 1 || rec->count > 16) return;
+  for (size_t i = 0; i < rec->count; ++i) tcp_restore_message_(rec->messages[i]);
+  tcp_messages_changed_();
+  ESP_LOGI(TAG, "TCP inbox migrated: %u messages", (unsigned) (tcp_inbox_.size() + tcp_direct_inbox_.size()));
 }
 
 void MeshCoreComponent::tcp_save_messages_() {
   if (!tcp_persist_messages_) return;
-  std::unique_ptr<StoredMessages> rec(new StoredMessages{});
-  rec->version = 1;
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + node_name_));
+  constexpr size_t meta = offsetof(StoredMessage, text);
+  // Direct messages first, then channel messages, preserving FIFO order
+  // within each class. CLI responses are never saved.
+  std::vector<uint8_t> data;
+  data.reserve(8 + (tcp_inbox_.size() + tcp_direct_inbox_.size()) * (meta + 161));
+  data.resize(8, 0);
+  uint32_t version = 3, count = 0;
+  memcpy(data.data(), &version, 4);
+  // Record boundaries let us retry smaller snapshots on old/full NVS.
+  std::vector<size_t> ends;
+  auto append = [&](const StoredMessage &m, size_t n) {
+    const auto *p = reinterpret_cast<const uint8_t *>(&m);
+    data.insert(data.end(), p, p + meta);
+    const auto *t = reinterpret_cast<const uint8_t *>(m.text);
+    data.insert(data.end(), t, t + n + 1);
+    ends.push_back(data.size()); ++count;
+  };
   for (const auto &msg : tcp_direct_inbox_) {
-    if (rec->count >= 16 || msg.type != TXT_TYPE_PLAIN) continue; // never persist remote CLI responses
-    auto &m = rec->messages[rec->count++];
+    if (msg.type != TXT_TYPE_PLAIN || msg.text.empty() || msg.text.size() > 158) continue;
+    StoredMessage m{};
     m.direct = 1; m.path = msg.path; m.type = msg.type; m.snr = msg.snr; m.timestamp = msg.timestamp;
     memcpy(m.identity, msg.key, 32); memcpy(m.text, msg.text.data(), msg.text.size());
+    append(m, msg.text.size());
   }
   for (const auto &msg : tcp_inbox_) {
-    if (rec->count >= 16) break;
-    const auto *ch = tcp_channel_at_(msg.channel); if (!ch) continue;
-    auto &m = rec->messages[rec->count++];
+    const auto *ch = tcp_channel_at_(msg.channel);
+    if (!ch || msg.text.empty() || msg.text.size() > 160) continue;
+    StoredMessage m{};
     m.channel = msg.channel; m.path = msg.path; m.snr = msg.snr; m.timestamp = msg.timestamp;
     tcp_channel_fingerprint_(*ch, m.identity); memcpy(m.text, msg.text.data(), msg.text.size());
+    append(m, msg.text.size());
   }
-  if (!tcp_messages_pref_.save(rec.get()) || !global_preferences->sync())
-    ESP_LOGW(TAG, "Inbox persistence failed");
+  const uint32_t wanted = count;
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open("meshcore", NVS_READWRITE, &handle);
+  if (err == ESP_OK) {
+    // Do not change the partition table or erase existing NVS data. On
+    // old/full partitions retain as many prioritized messages as fit.
+    for (;;) {
+      memcpy(data.data() + 4, &count, 4);
+      err = nvs_set_blob(handle, key.c_str(), data.data(), data.size());
+      if (err == ESP_OK) { err = nvs_commit(handle); break; }
+      if ((err != ESP_ERR_NVS_NOT_ENOUGH_SPACE && err != ESP_ERR_NVS_VALUE_TOO_LONG) || count == 0) break;
+      // Reduce in batches to bound flash attempts on undersized partitions.
+      // Drop oldest channel entries first, then oldest direct entries.
+      const uint32_t trim = count <= 4 ? 1 : std::max<uint32_t>(4, count / 4);
+      for (uint32_t j = 0; j < trim; ++j) {
+        size_t drop = 0;
+        for (size_t i = 0; i < count; ++i) {
+          const size_t begin = i == 0 ? 8 : ends[i - 1];
+          if (data[begin] == 0) { drop = i; break; }
+        }
+        const size_t begin = drop == 0 ? 8 : ends[drop - 1];
+        const size_t bytes = ends[drop] - begin;
+        data.erase(data.begin() + begin, data.begin() + ends[drop]);
+        ends.erase(ends.begin() + drop);
+        for (size_t i = drop; i < ends.size(); ++i) ends[i] -= bytes;
+        --count;
+      }
+    }
+    nvs_close(handle);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "TCP inbox persistence failed (%d); RAM inbox retained, retry in 60 s", (int) err);
+    tcp_messages_retry_ = true;
+    tcp_messages_dirty_ms_ = millis();
+    return;
+  }
+  if (count != wanted) ESP_LOGW(TAG, "TCP inbox flash space limited: saved %u/%u; remaining messages stay in RAM", (unsigned) count, (unsigned) wanted);
+  else if (count) ESP_LOGI(TAG, "TCP inbox persisted: %u messages (%u bytes)", (unsigned) count, (unsigned) data.size());
   tcp_messages_dirty_ = false;
+  tcp_messages_retry_ = false;
 }
 
 
@@ -884,7 +1015,7 @@ void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const ui
   size_t n = strnlen(reinterpret_cast<const char *>(data + 5), len - 5);
   std::string msg(reinterpret_cast<const char *>(data + 5), n);
   if (msg.empty() || n > 158 || !valid_chat_text(msg)) return;
-  if (tcp_direct_inbox_.size() >= 16) tcp_direct_inbox_.erase(tcp_direct_inbox_.begin());
+  if (!tcp_inbox_make_room_(true)) return;
   TcpDirect incoming{}; memcpy(incoming.key, ct.key, 32);
   incoming.path = packet->isRouteFlood() ? packet->path_len : 0xff; incoming.type = flags;
   incoming.snr = static_cast<int8_t>(packet->getSNR() * 4); incoming.timestamp = ts; incoming.text = msg;
@@ -1170,7 +1301,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (ch && name == ch->name &&
           (memcmp(key, ch->channel.secret, 16) == 0 ||
            (public_request && memcmp(ch->channel.secret, public_key, 16) == 0))) {
-        ESP_LOGI(TAG, "TCP companion confirmed YAML channel slot %u", (unsigned) data[1]);
+        ESP_LOGI(TAG, "TCP companion confirmed existing channel slot %u", (unsigned) data[1]);
         ok(); break;
       }
       if (!name.empty() && ((data[1] == 0 && !public_request) || (zero_key && !public_request))) { err(6); break; }

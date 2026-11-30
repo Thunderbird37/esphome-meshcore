@@ -509,9 +509,12 @@ class MeshCoreComponent : public Component {
   std::vector<TcpChat> tcp_inbox_;
   bool tcp_persist_messages_{false}, tcp_messages_dirty_{false};
   uint32_t tcp_messages_dirty_ms_{0};
-  ESPPreferenceObject tcp_messages_pref_;
+  static constexpr size_t TCP_INBOX_LIMIT = 128;
+  bool tcp_messages_retry_{false};
+  bool tcp_inbox_make_room_(bool direct);
   struct StoredMessage { uint8_t direct, channel, path, type; int8_t snr; uint8_t identity[32]; uint32_t timestamp; char text[161]; };
-  struct StoredMessages { uint32_t version, count; StoredMessage messages[16]; };
+  struct StoredMessages { uint32_t version, count; StoredMessage messages[16]; }; // legacy v2 snapshot, migration only
+  void tcp_restore_message_(const StoredMessage &m);
   void tcp_messages_changed_();
   void tcp_load_messages_();
   void tcp_save_messages_();

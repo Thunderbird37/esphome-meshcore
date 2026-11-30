@@ -67,8 +67,10 @@ def _tcp_client_ip(value):
 
 def _validate_tcp(config):
     if CONF_TCP_COMPANION in config:
-        if not 1 <= len(config[CONF_CHANNELS]) <= 16:
-            raise cv.Invalid("TCP companion requires 1–16 YAML channels")
+        if len(config[CONF_CHANNELS]) > 16:
+            raise cv.Invalid("TCP companion supports at most 16 YAML channels")
+        if not config[CONF_CHANNELS] and not config[CONF_TCP_COMPANION]["allow_channel_edits"]:
+            raise cv.Invalid("TCP companion without YAML channels requires allow_channel_edits: true")
         for ch in config[CONF_CHANNELS]:
             if len(base64.b64decode(ch[CONF_KEY])) != 16:
                 raise cv.Invalid("TCP companion supports 16-byte channel keys only")
