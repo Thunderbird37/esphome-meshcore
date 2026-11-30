@@ -152,6 +152,15 @@ class EsphomeMesh : public mesh::Mesh {
   /// In repeater role we let everything through; the dispatcher's
   /// dedup tables and path-length checks still keep the network sane.
   bool allowPacketForward(const mesh::Packet *packet) override;
+  mesh::DispatcherAction onRecvPacket(mesh::Packet *packet) override;
+  void logTx(mesh::Packet *packet, int len) override;
+  void logTxFail(mesh::Packet *packet, int len) override;
+  void log_forward_summary_();
+  bool forward_log_slot_();
+  void log_forward_tx_(mesh::Packet *packet, int len, bool success);
+  uint32_t fwd_rx_{0}, fwd_dup_{0}, fwd_scheduled_{0}, fwd_release_{0};
+  uint32_t fwd_flood_tx_{0}, fwd_flood_fail_{0}, fwd_other_tx_{0}, fwd_other_fail_{0};
+  uint32_t fwd_log_window_ms_{0}, fwd_log_lines_{0}, fwd_log_suppressed_{0};
   float getAirtimeBudgetFactor() const override { return 19.0f; }
 
  private:
@@ -522,6 +531,10 @@ class MeshCoreComponent : public Component {
    bool tcp_unscoped_{false};
    const TransportKey *tcp_effective_scope_() const;
    uint32_t forward_allowed_{0}, forward_denied_{0};
+   // Last policy decision within the synchronous Mesh::onRecvPacket call.
+   const char *forward_policy_reason_{"not-evaluated"};
+   const char *forward_policy_scope_{"unknown"};
+   uint32_t forward_denial_counts_[5]{}; // disabled, hop limit, invalid path, loop, region
    bool forwarding_enabled_{true};
    struct Neighbor { uint8_t key[32]; uint32_t seen; char name[32]; int16_t rssi; int8_t snr; bool discovery_only; };
    struct DiscoveryResult { uint8_t key[32]; uint8_t key_len, type; int16_t rssi; int8_t local_snr, remote_snr; };
