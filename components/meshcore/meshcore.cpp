@@ -321,6 +321,7 @@ void MeshCoreComponent::loop() {
 void MeshCoreComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "MeshCore:");
   ESP_LOGCONFIG(TAG, "  Node name: %s", this->node_name_.c_str());
+  ESP_LOGCONFIG(TAG, "  Originated flood path hash size: %u bytes", (unsigned)path_hash_size_);
   ESP_LOGCONFIG(TAG, "  TCP companion: %s", tcp_allowed_client_.empty() ? "disabled" : "enabled (IPv4 allowlist)");
   ESP_LOGCONFIG(TAG, "  Frequency: %.4f MHz", (float) LORA_FREQ);
   ESP_LOGCONFIG(TAG, "  Bandwidth: %.2f kHz", (float) LORA_BW);
@@ -426,12 +427,12 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
   }
   if (scope && !scope->isNull()) {
     uint16_t codes[2]{scope->calcTransportCode(pkt), 0};
-    this->mesh_->sendFlood(pkt, codes);
+    this->mesh_->sendFlood(pkt, codes, 0U, path_hash_size_);
   } else {
-    this->mesh_->sendFlood(pkt);
+    this->mesh_->sendFlood(pkt, uint32_t{0}, path_hash_size_);
   }
-  ESP_LOGD(TAG, "send_text_message flooded on '%s' (%s)", channel->name,
-           scope && !scope->isNull() ? "scoped" : "unscoped");
+  ESP_LOGD(TAG, "send_text_message flooded on '%s' (%s, hash=%u)", channel->name,
+           scope && !scope->isNull() ? "scoped" : "unscoped", (unsigned)path_hash_size_);
   return true;
 }
 
@@ -829,8 +830,8 @@ void MeshCoreComponent::tcp_send_peer_packet_(mesh::Packet *packet, const TcpCon
   if (ct.path_len != 0xff) mesh_->sendDirect(packet, ct.path, ct.path_len);
   else if (const auto *scope = tcp_effective_scope_()) {
     uint16_t codes[2]{scope->calcTransportCode(packet), 0};
-    mesh_->sendFlood(packet, codes);
-  } else mesh_->sendFlood(packet);
+    mesh_->sendFlood(packet, codes, 0U, path_hash_size_);
+  } else mesh_->sendFlood(packet, uint32_t{0}, path_hash_size_);
 }
 
 void MeshCoreComponent::tcp_ack_(mesh::Packet *packet, uint32_t ack) {
@@ -908,8 +909,8 @@ void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const ui
   if (!reply) return;
   if (!packet->isRouteFlood() && ct.path_len != 0xff)
     mesh_->sendDirect(reply, ct.path, ct.path_len, 200);
-  else if (scope) { uint16_t codes[2]{scope->calcTransportCode(reply), 0}; mesh_->sendFlood(reply, codes, 200); }
-  else mesh_->sendFlood(reply, 200);
+  else if (scope) { uint16_t codes[2]{scope->calcTransportCode(reply), 0}; mesh_->sendFlood(reply, codes, 200, path_hash_size_); }
+  else mesh_->sendFlood(reply, 200, path_hash_size_);
 }
 
 
@@ -1406,8 +1407,8 @@ bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope)
   if (flood) {
     if (scope) {
       uint16_t codes[2]{scope->calcTransportCode(pkt), 0};
-      mesh_->sendFlood(pkt, codes);
-    } else mesh_->sendFlood(pkt);
+      mesh_->sendFlood(pkt, codes, 0U, path_hash_size_);
+    } else mesh_->sendFlood(pkt, uint32_t{0}, path_hash_size_);
     last_flood_advert_ms_ = millis(); flood_retry_pending_ = false; ++tx_flood_adverts_queued_;
   } else {
     mesh_->sendZeroHop(pkt);
@@ -1649,7 +1650,7 @@ void EsphomeMesh::reply_remote_(mesh::Packet *request, const mesh::Identity &pee
     auto *reply = createDatagram(PAYLOAD_TYPE_RESPONSE, peer, secret, data, len);
     if (!reply) return;
     if (remote_path_len_ != 0xff) sendDirect(reply, remote_path_, remote_path_len_, 300);
-    else sendFlood(reply, 300, request->getPathHashSize());
+    else sendFlood(reply, 300, owner_->path_hash_size_);
   }
 }
 
@@ -2350,10 +2351,10 @@ void EsphomeMesh::log_forward_tx_(mesh::Packet *packet, int len, bool success) {
   if (!forward_log_slot_()) return;
   char id[9];
   forward_log_id(packet, id);
-  ESP_LOGI(TAG, "[FWD] TX_%s id=%s class=%s type=%u hops=%u len=%d",
+  ESP_LOGI(TAG, "[FWD] TX_%s id=%s class=%s type=%u hops=%u hash=%u len=%d",
            success ? "DONE" : "FAIL", id,
            forwarded ? "forwarded-flood" : (flood ? "other-flood" : "direct-unclassified"),
-           (unsigned)packet->getPayloadType(), (unsigned)hops, len);
+           (unsigned)packet->getPayloadType(), (unsigned)hops, (unsigned)size, len);
 }
 
 void EsphomeMesh::logTx(mesh::Packet *packet, int len) {

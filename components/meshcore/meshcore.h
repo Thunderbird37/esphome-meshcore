@@ -367,7 +367,8 @@ class MeshCoreComponent : public Component {
      this->gps_valid_ = !(std::isnan(latitude) || std::isnan(longitude));
    }
    void set_firmware_version(const std::string &version) { this->firmware_version_ = version; }
-   void set_path_hash_mode(int mode) { this->path_hash_mode_ = mode; }
+   void set_path_hash_mode(int mode) { this->path_hash_mode_ = mode; } // legacy metadata
+   void set_path_hash_size(uint8_t size) { if (size >= 1 && size <= 3) this->path_hash_size_ = size; }
    void set_owner_name(const std::string &name) { this->owner_name_ = name; }
    void set_owner_serial(const std::string &serial) { this->owner_serial_ = serial; }
    void set_owner_model(const std::string &model) { this->owner_model_ = model; }
@@ -616,7 +617,8 @@ class MeshCoreComponent : public Component {
    // firmware_version and path_hash_mode. Defaults are applied during
    // setup() if the YAML didn't provide them.
    std::string firmware_version_{};
-   int path_hash_mode_{2};  // mesh::PathHashMode::PATH_HASH_MODE_HMAC
+   int path_hash_mode_{2};  // legacy metadata, not a wire path width
+   uint8_t path_hash_size_{1}; // set by YAML codegen; repeater default is 2
 
    // owner.info
    std::string owner_name_{};

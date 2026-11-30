@@ -156,6 +156,7 @@ CONF_GPS_LATITUDE = "gps_latitude"
 CONF_GPS_LONGITUDE = "gps_longitude"
 CONF_FIRMWARE_VERSION = "firmware_version"
 CONF_PATH_HASH_MODE = "path.hash.mode"
+CONF_PATH_HASH_SIZE = "path_hash_size"
 
 CONF_OWNER_INFO = "owner.info"
 CONF_OWNER_NAME = "name"
@@ -436,6 +437,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_GPS_LONGITUDE): cv.float_range(min=-180, max=180),
             cv.Optional(CONF_FIRMWARE_VERSION): cv.string_strict,
             cv.Optional(CONF_PATH_HASH_MODE): cv.int_range(min=2, max=4),
+            cv.Optional(CONF_PATH_HASH_SIZE): cv.int_range(min=1, max=3),
             cv.Optional(CONF_OWNER_INFO): OWNER_INFO_SCHEMA,
             cv.Optional(CONF_ON_MESSAGE): automation.validate_automation(
                 {
@@ -460,6 +462,7 @@ async def to_code(config):
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
     cg.add(var.set_repeater(config[CONF_ROLE] == "repeater"))
+    cg.add(var.set_path_hash_size(config.get(CONF_PATH_HASH_SIZE, 2 if config[CONF_ROLE] == "repeater" else 1)))
     if tcp := config.get(CONF_TCP_COMPANION):
         cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
         cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))

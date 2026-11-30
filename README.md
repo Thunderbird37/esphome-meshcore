@@ -103,7 +103,8 @@ For external RF switch modules (e.g. Waveshare Core1262-868M), supply both `rxen
 | `tcp_companion` | Optional block; disabled unless configured |
 | `telemetry` | Optional sensor IDs: temperature (°C), humidity (%), pressure (hPa) |
 | `battery_pin` | Optional board voltage input; check hardware scaling |
-| `firmware_version`, `path.hash.mode`, `owner.info` | Existing metadata options; not all are exposed by TCP |
+| `path_hash_size` | 1–3 bytes per hop for locally originated floods; default 2 for repeaters, 1 for companions. Incoming forwarded paths retain their original width. |
+| `firmware_version`, `path.hash.mode`, `owner.info` | Existing metadata options; legacy `path.hash.mode` is not a wire path width; use `path_hash_size` instead |
 
 ### Channels and scopes
 
@@ -116,6 +117,7 @@ meshcore:
   zero_hop_advert_interval: 4h
   flood_advert_interval: 48h
   neighbor_timeout: 72h
+  path_hash_size: 2
   flood_max: 16
   flood_max_unscoped: 5
   flood_max_advert: 5
