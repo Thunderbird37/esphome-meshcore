@@ -387,6 +387,7 @@ class MeshCoreComponent : public Component {
   bool radio_reference_active() const { return reference_active_; }
   // RX-only test, never persists or retunes while the dispatcher is active.
   bool request_rf_test(int sf, int offset_khz, bool boost, bool sweep = false);
+  bool request_rf_switch_ab_test();
   void stop_rf_test();
   bool rf_test_active() const { return rf_active_; }
   std::string rf_test_summary() const { return rf_summary_; }
@@ -416,13 +417,15 @@ class MeshCoreComponent : public Component {
   void update_radio_reference_();
   bool service_rf_test_();
 #if defined(USE_SX1262)
-  bool apply_rf_test_profile_(int sf, int offset_khz, bool boost);
+  bool apply_rf_test_profile_(int sf, int offset_khz, bool boost, bool alternate_switch = false);
   void finish_rf_test_step_();
   void start_rf_test_step_();
   void restore_rf_test_();
 #endif
   bool rf_requested_{false}, rf_active_{false}, rf_restore_{false}, rf_sweep_{false};
   bool rf_boost_{true}, rf_original_boost_{false};
+  bool rf_switch_ab_{false};
+  int rf_rxen_level_{-1}, rf_txen_level_{-1};
   int rf_sf_{8}, rf_offset_{0}, rf_step_{0};
   uint32_t rf_requested_ms_{0}, rf_step_ms_{0}, rf_restore_ms_{0};
   uint32_t rf_rx_base_{0}, rf_errors_base_{0}, rf_irq_base_[6]{};
