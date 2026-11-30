@@ -238,6 +238,10 @@ button:
       - lambda: |-
           id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, 0, id(rf_test_boost).state, true);
   - platform: template
+    name: Start RF Switch AB Test
+    on_press:
+      - lambda: id(mesh_hub).request_rf_switch_ab_test();
+  - platform: template
     name: Stop RF Test
     on_press:
       - lambda: id(mesh_hub).stop_rf_test();
