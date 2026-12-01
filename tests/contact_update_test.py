@@ -28,16 +28,16 @@ struct MeshCoreComponent {
     uint8_t key[32]{}, type{}, flags{}, path_len{255}, path[64]{};
     char name[32]{}; uint32_t advert_ts{}, lastmod{}; int32_t lat{}, lon{};
   };
-  struct Direct { uint8_t key[32]{}; };
+  struct TcpDirect { uint8_t key[32]{}; };
   static constexpr size_t TCP_CONTACT_LIMIT=256;
   contact_safety::Table<TcpContact,256> tcp_contacts_;
-  std::vector<Direct> tcp_direct_inbox_;
+  std::vector<TcpDirect> tcp_direct_inbox_;
   struct { uint8_t flags=31, manual=1, max_hops=0; } contact_prefs_;
   struct { uint8_t key[32]{}; unsigned command=0, started=0; } tcp_remote_;
   struct { unsigned getCurrentTime() {return 100;} unsigned getCurrentTimeUnique() {return 101;} } rtc_clock_;
   bool contact_cache_only_=true, tcp_contact_sync_active_=false, tcp_started_=true, trusted_clock_=false;
   std::string tcp_allowed_client_="test";
-  unsigned pushes=0, changes=0, evictions=0; TcpContact last_push{};
+  unsigned pushes=0, changes=0; TcpContact last_push{};
   int tcp_find_contact_(const uint8_t *key, size_t n) const {
     for (size_t i=0;i<tcp_contacts_.size();++i) if (!memcmp(key,tcp_contacts_[i].key,n)) return i;
     return -1;
@@ -83,13 +83,13 @@ int main() {
   // 256 local records retained; cache-only never evicts on advert or import room request.
   while (c.tcp_contacts_.size()<256) assert(c.tcp_contacts_.emplace_back());
   peer.pub_key[0]=99; c.tcp_note_contact_(peer,2,"remote",4,0,0,1);
-  assert(c.tcp_contacts_.size()==256 && c.evictions==0 && !c.tcp_contact_room_());
+  assert(c.tcp_contacts_.size()==256 && c.tcp_tx_size_==0 && !c.tcp_contact_room_());
   // Backward-compatible mode: unread and active peers, favourites, sync protected.
   c.contact_cache_only_=false;
   for (auto &row:c.tcp_contacts_) row.flags=1;
   assert(!c.tcp_contact_room_());
   c.tcp_contacts_[0].flags=0;
-  MeshCoreComponent::Direct dm; memcpy(dm.key,c.tcp_contacts_[0].key,32);
+  MeshCoreComponent::TcpDirect dm; memcpy(dm.key,c.tcp_contacts_[0].key,32);
   c.tcp_direct_inbox_.push_back(dm); assert(!c.tcp_contact_room_());
   c.tcp_direct_inbox_.clear(); c.tcp_remote_.command=1; memcpy(c.tcp_remote_.key,c.tcp_contacts_[0].key,32);
   assert(!c.tcp_contact_room_());
