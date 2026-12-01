@@ -157,6 +157,8 @@ text_sensor:
       name: Mesh Discovery Summary
     radio_registers:
       name: Mesh Radio Registers
+    crash_summary:
+      name: Mesh Crash Summary
   - platform: template
     name: RF Test Summary
     lambda: return id(mesh_hub).rf_test_summary();
