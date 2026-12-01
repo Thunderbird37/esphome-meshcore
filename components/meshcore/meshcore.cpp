@@ -206,7 +206,7 @@ void MeshCoreComponent::start_mesh_() {
 
   // Do not import the old, unauthenticated mesh-learned timestamp.
   mesh_time_pref_ = global_preferences->make_preference<uint32_t>(
-      fnv1_hash(std::string("meshcore.trusted_time.v2.") + node_name_));
+      fnv1_hash(std::string("meshcore.trusted_time.v2.") + storage_id()));
   uint32_t saved_ts = 0;
   if (mesh_time_pref_.load(&saved_ts) && saved_ts >= build_epoch_) {
     rtc_clock_.setCurrentTime(saved_ts);
@@ -242,7 +242,7 @@ void MeshCoreComponent::start_mesh_() {
   poll_clock_();
 
   if (remote_enabled()) {
-    remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + node_name_));
+    remote_login_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash(std::string("meshcore.remote.login.") + storage_id()));
     remote_login_pref_.load(&remote_login_highwater_);
   }
   this->mesh_->begin();
@@ -315,6 +315,7 @@ void MeshCoreComponent::loop() {
 void MeshCoreComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "MeshCore:");
   ESP_LOGCONFIG(TAG, "  Node name: %s", this->node_name_.c_str());
+  ESP_LOGCONFIG(TAG, "  Storage ID: %s", this->storage_id().c_str());
   ESP_LOGCONFIG(TAG, "  Originated flood path hash size: %u bytes", (unsigned)path_hash_size_);
   ESP_LOGCONFIG(TAG, "  TCP companion: %s", tcp_allowed_client_.empty() ? "disabled" : "enabled (IPv4 allowlist)");
   ESP_LOGCONFIG(TAG, "  Frequency: %.4f MHz", (float) LORA_FREQ);
@@ -515,7 +516,7 @@ void MeshCoreComponent::tcp_load_channels_() {
   if (!tcp_channel_edits_) return;
   for (size_t slot = 0; slot < 16; ++slot) {
     if (tcp_channel_at_(slot)) continue;
-    auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + node_name_ + "." + std::to_string(slot)));
+    auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + storage_id() + "." + std::to_string(slot)));
     StoredChannel rec{};
     const uint8_t public_key[16]{0x8b,0x33,0x87,0xe9,0xc5,0xcd,0xea,0x6a,0xc9,0xe5,0xed,0xba,0xa1,0x15,0xcd,0x72};
     if (!pref.load(&rec)) {
@@ -564,7 +565,7 @@ bool MeshCoreComponent::tcp_save_channel_(size_t slot, const std::string &name, 
   rec.version = 1;
   memcpy(rec.name, name.data(), name.size());
   if (!name.empty()) memcpy(rec.key, key, 16);
-  auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + node_name_ + "." + std::to_string(slot)));
+  auto pref = global_preferences->make_preference<StoredChannel>(fnv1_hash("meshcore.tcp.channel.v1." + storage_id() + "." + std::to_string(slot)));
   if (!pref.save(&rec) || !global_preferences->sync()) return false;
   tcp_dynamic_[slot] = rec;
   tcp_rebuild_channels_();
@@ -743,7 +744,7 @@ void MeshCoreComponent::tcp_load_messages_() {
   if (!tcp_persist_messages_) return;
   // Compact v3 NVS blob: version/count, then fixed metadata + NUL-terminated text.
   // Use native NVS variable-length blobs rather than a fixed 26 KB preference.
-  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + node_name_));
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + storage_id()));
   constexpr size_t meta = offsetof(StoredMessage, text);
   nvs_handle_t handle;
   esp_err_t err = nvs_open("meshcore", NVS_READONLY, &handle);
@@ -790,7 +791,7 @@ void MeshCoreComponent::tcp_load_messages_() {
 
   // First boot after upgrade: import the old fixed-size preference, without
   // deleting it. A valid v3 snapshot (including an empty one) always wins.
-  auto legacy = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v2." + node_name_));
+  auto legacy = global_preferences->make_preference<StoredMessages>(fnv1_hash("meshcore.tcp.inbox.v2." + storage_id()));
   std::unique_ptr<StoredMessages> rec(new StoredMessages{});
   if (!legacy.load(rec.get()) || rec->version != 1 || rec->count > 16) return;
   for (size_t i = 0; i < rec->count; ++i) tcp_restore_message_(rec->messages[i]);
@@ -800,7 +801,7 @@ void MeshCoreComponent::tcp_load_messages_() {
 
 void MeshCoreComponent::tcp_save_messages_() {
   if (!tcp_persist_messages_) return;
-  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + node_name_));
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + storage_id()));
   constexpr size_t meta = offsetof(StoredMessage, text);
   // Direct messages first, then channel messages, preserving FIFO order
   // within each class. CLI responses are never saved.
@@ -877,7 +878,7 @@ void MeshCoreComponent::tcp_save_messages_() {
 
 
 void MeshCoreComponent::tcp_load_contacts_() {
-  contact_prefs_store_ = global_preferences->make_preference<ContactPrefs>(fnv1_hash("meshcore.tcp.contactprefs.v1." + node_name_));
+  contact_prefs_store_ = global_preferences->make_preference<ContactPrefs>(fnv1_hash("meshcore.tcp.contactprefs.v1." + storage_id()));
   ContactPrefs prefs{};
   if (contact_prefs_store_.load(&prefs) && prefs.version == 1 && prefs.manual <= 1 && prefs.max_hops <= 64 && !(prefs.flags & 0xe0))
     contact_prefs_ = prefs;
@@ -887,7 +888,7 @@ void MeshCoreComponent::tcp_load_contacts_() {
         (ct.path_len != 0xff && !mesh::Packet::isValidPathLen(ct.path_len))) return;
     if (tcp_find_contact_(ct.key, 32) < 0) tcp_contacts_.push_back(ct);
   };
-  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + node_name_));
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + storage_id()));
   nvs_handle_t handle;
   esp_err_t err = nvs_open("meshcore", NVS_READONLY, &handle);
   if (err == ESP_OK) {
@@ -932,7 +933,7 @@ void MeshCoreComponent::tcp_load_contacts_() {
     nvs_close(handle);
   }
   if (err != ESP_ERR_NVS_NOT_FOUND) { ESP_LOGW(TAG, "Contacts open failed (%d)", (int)err); return; }
-  auto legacy = global_preferences->make_preference<StoredContacts>(fnv1_hash("meshcore.tcp.contacts.v1." + node_name_));
+  auto legacy = global_preferences->make_preference<StoredContacts>(fnv1_hash("meshcore.tcp.contacts.v1." + storage_id()));
   std::unique_ptr<StoredContacts> rec(new StoredContacts{});
   if (!legacy.load(rec.get()) || rec->version != 1 || rec->count > 32) return;
   for (size_t i = 0; i < rec->count; ++i) restore(rec->contacts[i]);
@@ -951,7 +952,7 @@ void MeshCoreComponent::tcp_contacts_changed_() {
 
 void MeshCoreComponent::tcp_save_contacts_() {
   if (tcp_allowed_client_.empty()) return;
-  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + node_name_));
+  const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + storage_id()));
   // Put favourites first, then newest contacts.
   std::vector<const TcpContact *> ordered;
   for (const auto &ct : tcp_contacts_) ordered.push_back(&ct);
@@ -1891,13 +1892,20 @@ bool MeshCoreComponent::load_or_create_identity_() {
   // 2. NVS cache. Persists the keypair generated on first boot so we
   //    don't look like a brand-new node to peers after every reset.
   this->identity_pref_ = global_preferences->make_preference<uint8_t[PRV_KEY_SIZE + PUB_KEY_SIZE]>(
-      fnv1_hash(std::string("meshcore.identity.") + this->node_name_));
+      fnv1_hash(std::string("meshcore.identity.") + storage_id()));
 
   uint8_t blob[PRV_KEY_SIZE + PUB_KEY_SIZE];
   if (this->identity_pref_.load(&blob)) {
     this->mesh_->self_id.readFrom(blob, sizeof(blob));
     ESP_LOGCONFIG(TAG, "Loaded persistent identity from preferences");
     return true;
+  }
+
+  // An explicit rename namespace must already contain the old identity.
+  // Fail closed on a typo or unreadable preferences instead of silently creating a new node.
+  if (!storage_id_.empty() && storage_id_ != node_name_) {
+    ESP_LOGE(TAG, "No existing identity for storage_id %s; refusing to generate a replacement. Restore the exact previous node_name or supply the existing static private_key.", storage_id().c_str());
+    return false;
   }
 
   // 3. First boot, no YAML override: generate and cache.
