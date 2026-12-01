@@ -20,7 +20,7 @@ fixture = r'''
 #include <vector>
 using namespace esphome::meshcore;
 namespace mesh { struct Identity { uint8_t pub_key[32]{}; }; }
-enum class CrashStage { ContactUpdate, ContactValidate, ContactInsert, ContactWrite, ContactPush };
+enum class CrashStage { ContactUpdate, ContactValidate, ContactInsert, ContactWrite, ContactPush, TcpFrame };
 struct CrashScope { CrashScope(CrashStage, unsigned) {} };
 unsigned millis() { return 1000; }
 struct MeshCoreComponent {
@@ -44,12 +44,18 @@ struct MeshCoreComponent {
   }
   void tcp_contact_frame_(uint8_t code, const TcpContact &ct) {assert(code==0x8a); ++pushes; last_push=ct;}
   void tcp_contacts_changed_() {++changes;}
-  void tcp_frame_(const uint8_t *, size_t) {++evictions;}
+  static constexpr size_t TCP_TX_LIMIT=8192;
+  std::unique_ptr<uint8_t[]> tcp_tx_{new uint8_t[TCP_TX_LIMIT]};
+  size_t tcp_tx_size_=0;
+  int tcp_client_=1;
+  void tcp_close_client_() {tcp_client_=-1; tcp_tx_size_=0;}
+  bool tcp_frame_(const uint8_t *, size_t);
   bool tcp_contact_room_();
   void tcp_note_contact_(const mesh::Identity &, uint8_t, const char *, uint32_t, int32_t, int32_t, uint8_t);
 };
 '''
 fixture += method("bool MeshCoreComponent::tcp_contact_room_()")
+fixture += method("bool MeshCoreComponent::tcp_frame_(")
 fixture += method("void MeshCoreComponent::tcp_note_contact_(")
 fixture += r'''
 int main() {
@@ -88,7 +94,15 @@ int main() {
   c.tcp_direct_inbox_.clear(); c.tcp_remote_.command=1; memcpy(c.tcp_remote_.key,c.tcp_contacts_[0].key,32);
   assert(!c.tcp_contact_room_());
   c.tcp_remote_.command=0; c.tcp_contact_sync_active_=true; assert(!c.tcp_contact_room_());
-  c.tcp_contact_sync_active_=false; assert(c.tcp_contact_room_() && c.evictions==1);
+  c.tcp_contact_sync_active_=false; assert(c.tcp_contact_room_());
+  assert(c.tcp_tx_size_==36 && c.tcp_tx_[0]=='>' && c.tcp_tx_[1]==33 && c.tcp_tx_[2]==0);
+  assert(c.tcp_tx_[3]==0x8f && c.tcp_tx_[4]==42);
+  // Fill the exact remaining capacity, then overflow without writing beyond it.
+  uint8_t payload[176]{};
+  c.tcp_tx_size_=MeshCoreComponent::TCP_TX_LIMIT-179;
+  assert(c.tcp_frame_(payload,sizeof(payload)));
+  assert(c.tcp_tx_size_==MeshCoreComponent::TCP_TX_LIMIT);
+  assert(!c.tcp_frame_(payload,1) && c.tcp_client_==-1 && c.tcp_tx_size_==0);
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

@@ -552,7 +552,10 @@ class MeshCoreComponent : public Component {
   bool tcp_raw_reported_{false}, tcp_raw_drop_reported_{false};
   uint8_t tcp_app_version_{3};
   uint32_t tcp_retry_ms_{0}, tcp_last_io_{0}, tcp_last_send_{0};
-  std::vector<uint8_t> tcp_rx_, tcp_tx_;
+  std::vector<uint8_t> tcp_rx_;
+  static constexpr size_t TCP_TX_LIMIT = 8192;
+  std::unique_ptr<uint8_t[]> tcp_tx_;
+  size_t tcp_tx_size_{0};
   struct TcpChat { uint8_t channel, path; int8_t snr; uint32_t timestamp; std::string text; };
   std::vector<TcpChat> tcp_inbox_;
   bool tcp_persist_messages_{false}, tcp_messages_dirty_{false};

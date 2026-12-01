@@ -355,11 +355,13 @@ void MeshCoreComponent::start_mesh_() {
   tcp_yaml_channels_ = channels_.size();
   if (!tcp_allowed_client_.empty()) {
     // Both tables fit in separate bounded blocks; no doubling/copy during RX.
-    ESP_LOGI(TAG, "Contact tables: %u + %u bytes, capacity %u each",
+    ESP_LOGI(TAG, "Contacts: %u bytes; advert paths: %u bytes; sync/TCP TX: %u bytes; capacity: %u contacts",
              (unsigned)(sizeof(TcpContact)*TCP_CONTACT_LIMIT),
-             (unsigned)(sizeof(TcpAdvertPath)*TCP_CONTACT_LIMIT), (unsigned)TCP_CONTACT_LIMIT);
-    if (!tcp_contacts_.init() || !tcp_advert_paths_.init() || !tcp_contact_sync_.init()) {
-      ESP_LOGE(TAG, "Contact table allocation failed; component stopped, NVS retained");
+             (unsigned)(sizeof(TcpAdvertPath)*TCP_CONTACT_LIMIT),
+             (unsigned)(sizeof(uint16_t)*TCP_CONTACT_LIMIT + TCP_TX_LIMIT), (unsigned)TCP_CONTACT_LIMIT);
+    tcp_tx_.reset(new (std::nothrow) uint8_t[TCP_TX_LIMIT]);
+    if (!tcp_tx_ || !tcp_contacts_.init() || !tcp_advert_paths_.init() || !tcp_contact_sync_.init()) {
+      ESP_LOGE(TAG, "TCP/contact allocation failed; component stopped, NVS retained");
       mark_failed(); return;
     }
     ESP_LOGI(TAG, "Contact tables allocated: free heap=%u, largest block=%u",
@@ -582,7 +584,7 @@ void MeshCoreComponent::tcp_close_client_() {
   tcp_guests_.clear(); tcp_guest_last_send_ = 0;
   tcp_contact_sync_active_ = false; tcp_contact_sync_.clear(); tcp_contact_sync_pos_ = 0;
   tcp_rx_.clear();
-  tcp_tx_.clear();
+  tcp_tx_size_ = 0;
 }
 
 void MeshCoreComponent::tcp_close_() {
@@ -595,12 +597,14 @@ void MeshCoreComponent::on_shutdown() { if (tcp_contacts_dirty_) tcp_save_contac
 
 bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
   CrashScope trace(CrashStage::TcpFrame, static_cast<uint32_t>(len));
-  if (tcp_client_ < 0 || !len || len > 176) return false;
-  if (tcp_tx_.size() + len + 3 > 8192) { tcp_close_client_(); return false; }
-  tcp_tx_.push_back('>');
-  tcp_tx_.push_back(static_cast<uint8_t>(len));
-  tcp_tx_.push_back(static_cast<uint8_t>(len >> 8));
-  tcp_tx_.insert(tcp_tx_.end(), data, data + len);
+  if (tcp_client_ < 0 || !tcp_tx_ || !len || len > 176) return false;
+  if (tcp_tx_size_ + len + 3 > TCP_TX_LIMIT) { tcp_close_client_(); return false; }
+  auto *frame = tcp_tx_.get() + tcp_tx_size_;
+  frame[0] = '>';
+  frame[1] = static_cast<uint8_t>(len);
+  frame[2] = static_cast<uint8_t>(len >> 8);
+  memcpy(frame + 3, data, len);
+  tcp_tx_size_ += len + 3;
   return true;
 }
 
@@ -758,9 +762,13 @@ void MeshCoreComponent::tcp_loop_() {
     return true;
   }), tcp_guests_.end());
   if (now - tcp_last_io_ >= 120000U) { tcp_close_client_(); return; }
-  if (!tcp_tx_.empty()) {
-    int n = lwip_send(tcp_client_, tcp_tx_.data(), tcp_tx_.size(), 0);
-    if (n > 0) { tcp_tx_.erase(tcp_tx_.begin(), tcp_tx_.begin() + n); tcp_last_io_ = now; }
+  if (tcp_tx_size_) {
+    int n = lwip_send(tcp_client_, tcp_tx_.get(), tcp_tx_size_, 0);
+    if (n > 0) {
+      tcp_tx_size_ -= n;
+      memmove(tcp_tx_.get(), tcp_tx_.get() + n, tcp_tx_size_);
+      tcp_last_io_ = now;
+    }
     else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { tcp_close_client_(); return; }
   }
   tcp_pump_contacts_();
@@ -1163,14 +1171,14 @@ bool MeshCoreComponent::tcp_contact_room_() {
 void MeshCoreComponent::tcp_pump_contacts_() {
   if (!tcp_contact_sync_active_ || tcp_client_ < 0) return;
   // Keep the bulk contact stream well below the live-RX backlog cutoff.
-  for (int i=0; i<4 && tcp_tx_.size()<768 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
+  for (int i=0; i<4 && tcp_tx_size_<768 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
     const size_t idx = tcp_contact_sync_[tcp_contact_sync_pos_];
     if (idx >= tcp_contacts_.size()) { tcp_close_client_(); return; }
     tcp_contact_frame_(3,tcp_contacts_[idx]);
     if (tcp_client_<0) return;
     ++tcp_contact_sync_pos_;
   }
-  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_.size()<768) {
+  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_size_<768) {
     uint8_t out[5]{4}; memcpy(out+1,&tcp_contact_sync_latest_,4);
     tcp_frame_(out,sizeof(out));
     tcp_contact_sync_active_=false;
@@ -2975,10 +2983,10 @@ bool EsphomeMesh::forward_log_slot_() {
 
 void EsphomeMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   if (!owner_->tcp_started_ || owner_->tcp_client_ < 0 || !raw || len <= 0) return;
-  if (len > 173 || owner_->tcp_tx_.size() > 4096) {
+  if (len > 173 || owner_->tcp_tx_size_ > 4096) {
     if (!owner_->tcp_raw_drop_reported_) {
       owner_->tcp_raw_drop_reported_ = true;
-      ESP_LOGW(TAG, "TCP live RX frame skipped: raw=%d backlog=%u", len, (unsigned)owner_->tcp_tx_.size());
+      ESP_LOGW(TAG, "TCP live RX frame skipped: raw=%d backlog=%u", len, (unsigned)owner_->tcp_tx_size_);
     }
     return;
   }
