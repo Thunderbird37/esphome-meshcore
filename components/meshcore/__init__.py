@@ -427,6 +427,7 @@ CONFIG_SCHEMA = cv.All(
                 cv.Optional("port", default=5000): cv.int_range(min=1024, max=65535),
                 cv.Optional("allow_channel_edits", default=True): cv.boolean,
                 cv.Optional("persist_messages", default=False): cv.boolean,
+                cv.Optional("contact_cache_only", default=False): cv.boolean,
             }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional("telemetry"): cv.Schema({
@@ -485,6 +486,7 @@ async def to_code(config):
         cg.add(var.set_tcp_companion(tcp["allowed_client"], tcp["port"]))
         cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
         cg.add(var.set_tcp_persist_messages(tcp["persist_messages"]))
+        cg.add(var.set_contact_cache_only(tcp["contact_cache_only"]))
     if telem := config.get("telemetry"):
         for name in ("temperature", "humidity", "pressure"):
             if name in telem:

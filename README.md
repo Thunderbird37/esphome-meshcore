@@ -153,6 +153,7 @@ meshcore:
     port: 5000
     allow_channel_edits: true
     persist_messages: false
+    contact_cache_only: false  # Set true when the TCP client keeps discovered contacts.
 ```
 
 Connect a supported MeshCore app using the ESP's LAN IPv4 address and TCP port 5000. The allowed client is the phone's source IPv4 as seen by the ESP, not the ESP address. Reserve that address and restrict the firewall to the intended client. During onboarding, confirm the exact YAML name, radio profile, power and GPS values (zero/disabled when unset); the Companion repeat flag is separate from the actual HA-controlled repeater. App provisioning cannot change the radio or identity.
@@ -290,6 +291,12 @@ meshcore:
 ```
 
 CayenneLPP channel 1 contains available board voltage and MCU temperature. Channel 2 contains configured environmental values. Non-finite or unavailable readings are omitted. The TCP client and authenticated inbound remote RF session can request telemetry. No unauthenticated weather broadcast is performed by this feature. Use a private channel/automation if you want periodic weather messages.
+
+### Keep newly discovered contacts on the TCP client
+
+Set `meshcore.tcp_companion.contact_cache_only: true` to stop signed adverts from adding or replacing device contacts. Valid named adverts for unknown identities are reported with the standard `0x8a` contact push while a TCP client is connected and has started its session. There is no replay of unknown adverts received while disconnected. Existing contacts continue to receive advert updates, and explicit imports work up to 256 contacts without evicting another record. Keep regular DM peers on the device so it can decrypt and queue their messages while the client is offline.
+
+With mc-webui 2.20.2, enable manual contact approval in the contact settings so the NAS treats unknown pushes as cache entries. “Push to Device” explicitly adds the selected contact. “Move to Cache” expects an existing NAS record and attempts device removal, but this version can report success without checking the device's reply. Verify the device list after a refresh before relying on a move. The firmware refuses removal while the contact has unread DMs or an active remote request. No bulk migration is needed to enable the option.
 
 ## Test and troubleshooting
 

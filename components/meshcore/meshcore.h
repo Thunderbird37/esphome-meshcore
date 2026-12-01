@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include "contact_safety.h"
 #include <string>
 #include <vector>
 #include <esp_timer.h>
@@ -358,6 +359,7 @@ class MeshCoreComponent : public Component {
   void set_storage_id(const std::string &id) { this->storage_id_ = id; }
   const std::string &storage_id() const { return storage_id_.empty() ? node_name_ : storage_id_; }
   void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
+  void set_contact_cache_only(bool enabled) { contact_cache_only_ = enabled; }
   void set_tcp_channel_edits(bool enabled) { tcp_channel_edits_ = enabled; }
   void set_tcp_persist_messages(bool enabled) { tcp_persist_messages_ = enabled; }
   void set_telemetry_temperature(sensor::Sensor *s) { telemetry_temperature_ = s; }
@@ -494,29 +496,30 @@ class MeshCoreComponent : public Component {
     uint32_t advert_ts{0}, lastmod{0};
     int32_t lat{0}, lon{0};
   };
-  std::vector<TcpContact> tcp_contacts_;
   static constexpr size_t TCP_CONTACT_LIMIT = 256;
+  contact_safety::Table<TcpContact, TCP_CONTACT_LIMIT> tcp_contacts_;
+  bool contact_cache_only_{false};
   struct StoredContacts { uint32_t version, count; TcpContact contacts[32]; }; // legacy only
   struct ContactPrefs { uint8_t version{1}, manual{1}, flags{0x1f}, max_hops{0}; };
   ContactPrefs contact_prefs_;
   ESPPreferenceObject contact_prefs_store_;
   bool tcp_save_contact_prefs_();
   bool tcp_contact_room_();
-  std::vector<uint16_t> tcp_contact_sync_;
+  contact_safety::Table<uint16_t, TCP_CONTACT_LIMIT> tcp_contact_sync_;
   size_t tcp_contact_sync_pos_{0};
   uint32_t tcp_contact_sync_latest_{0};
   bool tcp_contact_sync_active_{false};
   void tcp_pump_contacts_();
   bool tcp_contacts_dirty_{false};
   uint32_t tcp_contacts_dirty_ms_{0};
-  void tcp_load_contacts_();
+  bool tcp_load_contacts_();
   void tcp_save_contacts_();
   void tcp_contacts_changed_();
   int tcp_find_contact_(const uint8_t *key, size_t len) const;
   void tcp_contact_frame_(uint8_t code, const TcpContact &contact);
   void tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon, uint8_t hops);
   struct TcpAdvertPath { uint8_t key[32]{}, path[MAX_PATH_SIZE]{}, path_len{0}; uint32_t received{0}, seen_ms{0}; };
-  std::vector<TcpAdvertPath> tcp_advert_paths_;
+  contact_safety::Table<TcpAdvertPath, TCP_CONTACT_LIMIT> tcp_advert_paths_;
   void tcp_note_advert_path_(const mesh::Identity &id, const mesh::Packet *packet);
   struct PendingGuest { uint8_t key[32]{}; uint32_t tag{0}, started{0}; };
   std::vector<PendingGuest> tcp_guests_;

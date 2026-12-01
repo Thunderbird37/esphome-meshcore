@@ -59,6 +59,7 @@ meshcore:
     port: 5000
     allow_channel_edits: true
     persist_messages: false
+    contact_cache_only: true
   telemetry:
     temperature: example_temperature
     humidity: example_humidity
