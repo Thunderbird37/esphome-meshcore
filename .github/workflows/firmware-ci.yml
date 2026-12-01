@@ -8,6 +8,17 @@ on:
 permissions:
   contents: read
 jobs:
+  contact-safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Contact bounds, UTF-8, advert flags and cache-only policy
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/contact_safety_test.cpp -o /tmp/contact-safety
+          /tmp/contact-safety
+          g++ -std=c++17 -Wall -Wextra -Werror tests/contact_allocation_failure_test.cpp -o /tmp/contact-allocation-failure
+          /tmp/contact-allocation-failure
+          CXX=g++ python3 tests/contact_update_test.py
   compile:
     runs-on: ubuntu-latest
     timeout-minutes: 35

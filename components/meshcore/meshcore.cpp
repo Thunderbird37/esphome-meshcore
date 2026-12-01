@@ -21,6 +21,8 @@
 #include <nvs.h>
 #include <esp_attr.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
+#include <array>
 
 namespace esphome {
 namespace meshcore {
@@ -35,7 +37,7 @@ enum class CrashStage : uint32_t {
   Idle, Startup, Clock, RadioMonitor, MeshLoop, TcpLoop, TcpCommand,
   TcpFrame, Advert, DiscoveryStart, DiscoveryRx, RxPacket, RxAdvert,
   RxControl, RxGroup, RxPeer, RxAnon, SaveContacts, SaveInbox, Stats, TxLog,
-  ContactUpdate, AdvertPath
+  ContactUpdate, AdvertPath, ContactValidate, ContactInsert, ContactWrite, ContactPush
 };
 constexpr uint32_t CRASH_MAGIC = 0x4d435231U;
 struct CrashBreadcrumb {
@@ -71,6 +73,10 @@ const char *crash_stage_name(uint32_t v) {
     case CrashStage::TxLog: return "TX completion";
     case CrashStage::ContactUpdate: return "contact update";
     case CrashStage::AdvertPath: return "advert path cache";
+    case CrashStage::ContactValidate: return "contact validate";
+    case CrashStage::ContactInsert: return "contact insert";
+    case CrashStage::ContactWrite: return "contact write";
+    case CrashStage::ContactPush: return "contact push";
     default: return "invalid";
   }
 }
@@ -106,7 +112,7 @@ void crash_begin_boot() {
   const bool abnormal = reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
                         reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT;
   if (abnormal && crash_crumb.magic == CRASH_MAGIC && crash_crumb.inverse == ~CRASH_MAGIC &&
-      crash_crumb.stage <= static_cast<uint32_t>(CrashStage::AdvertPath)) {
+      crash_crumb.stage <= static_cast<uint32_t>(CrashStage::ContactPush)) {
     snprintf(crash_summary, sizeof(crash_summary),
              "reset=%u stage=%s detail=0x%lx at=%lums; last TCP=0x%lx at=%lums; op=%s/%lu at=%lums; last RX=0x%lx at=%lums",
              (unsigned) reason, crash_stage_name(crash_crumb.stage), (unsigned long)crash_crumb.detail,
@@ -347,7 +353,24 @@ void MeshCoreComponent::start_mesh_() {
   this->pending_channels_.clear();
   this->pending_channels_.shrink_to_fit();
   tcp_yaml_channels_ = channels_.size();
-  if (!tcp_allowed_client_.empty()) { tcp_load_channels_(); tcp_load_contacts_(); tcp_load_messages_(); }
+  if (!tcp_allowed_client_.empty()) {
+    // Both tables fit in separate bounded blocks; no doubling/copy during RX.
+    ESP_LOGI(TAG, "Contacts: %u bytes; advert paths: %u bytes; sync/TCP TX: %u bytes; capacity: %u contacts",
+             (unsigned)(sizeof(TcpContact)*TCP_CONTACT_LIMIT),
+             (unsigned)(sizeof(TcpAdvertPath)*TCP_CONTACT_LIMIT),
+             (unsigned)(sizeof(uint16_t)*TCP_CONTACT_LIMIT + TCP_TX_LIMIT), (unsigned)TCP_CONTACT_LIMIT);
+    tcp_tx_.reset(new (std::nothrow) uint8_t[TCP_TX_LIMIT]);
+    if (!tcp_tx_ || !tcp_contacts_.init() || !tcp_advert_paths_.init() || !tcp_contact_sync_.init()) {
+      ESP_LOGE(TAG, "TCP/contact allocation failed; component stopped, NVS retained");
+      mark_failed(); return;
+    }
+    ESP_LOGI(TAG, "Contact tables allocated: free heap=%u, largest block=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    tcp_load_channels_();
+    if (!tcp_load_contacts_()) { mark_failed(); return; }
+    tcp_load_messages_();
+  }
   poll_clock_();
 
   if (remote_enabled()) {
@@ -446,6 +469,7 @@ void MeshCoreComponent::dump_config() {
   }
 #endif
   ESP_LOGCONFIG(TAG, "  Channels configured: %u", (unsigned) this->channels_.size());
+  if (!tcp_allowed_client_.empty()) ESP_LOGCONFIG(TAG, "  TCP cache-only: %s", YESNO(contact_cache_only_));
   if (!tcp_allowed_client_.empty()) ESP_LOGCONFIG(TAG, "  TCP contacts: %u/%u, auto-add flags=0x%02x max hops=%u", (unsigned)tcp_contacts_.size(), (unsigned)TCP_CONTACT_LIMIT, contact_prefs_.flags, contact_prefs_.max_hops);
   if (!tcp_allowed_client_.empty()) ESP_LOGCONFIG(TAG, "  TCP offline inbox: %u shared entries, flash persistence %s", (unsigned) TCP_INBOX_LIMIT, tcp_persist_messages_ ? "enabled" : "disabled");
   ESP_LOGCONFIG(TAG, "  Role: %s", this->repeater_ ? "repeater" : "companion");
@@ -543,27 +567,7 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
 
 // Reject malformed UTF-8 and binary control bytes before crossing the API boundary.
 static bool valid_chat_text(const std::string &text) {
-  for (size_t i = 0; i < text.size();) {
-    const uint8_t a = static_cast<uint8_t>(text[i++]);
-    if (a < 0x80) {
-      if ((a < 0x20 && a != '\n' && a != '\r' && a != '\t') || a == 0x7f) return false;
-      continue;
-    }
-    unsigned n;
-    uint32_t cp, minimum;
-    if (a >= 0xc2 && a <= 0xdf) { n = 1; cp = a & 0x1f; minimum = 0x80; }
-    else if (a >= 0xe0 && a <= 0xef) { n = 2; cp = a & 0x0f; minimum = 0x800; }
-    else if (a >= 0xf0 && a <= 0xf4) { n = 3; cp = a & 7; minimum = 0x10000; }
-    else return false;
-    if (text.size() - i < n) return false;
-    while (n--) {
-      const uint8_t b = static_cast<uint8_t>(text[i++]);
-      if ((b & 0xc0) != 0x80) return false;
-      cp = (cp << 6) | (b & 0x3f);
-    }
-    if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
-  }
-  return true;
+  return contact_safety::valid_text(text.data(), text.size());
 }
 
 
@@ -578,9 +582,9 @@ void MeshCoreComponent::tcp_close_client_() {
   tcp_unscoped_ = false;
   tcp_remote_.command = 0;
   tcp_guests_.clear(); tcp_guest_last_send_ = 0;
-  tcp_contact_sync_active_ = false; std::vector<uint16_t>().swap(tcp_contact_sync_); tcp_contact_sync_pos_ = 0;
+  tcp_contact_sync_active_ = false; tcp_contact_sync_.clear(); tcp_contact_sync_pos_ = 0;
   tcp_rx_.clear();
-  tcp_tx_.clear();
+  tcp_tx_size_ = 0;
 }
 
 void MeshCoreComponent::tcp_close_() {
@@ -593,12 +597,14 @@ void MeshCoreComponent::on_shutdown() { if (tcp_contacts_dirty_) tcp_save_contac
 
 bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
   CrashScope trace(CrashStage::TcpFrame, static_cast<uint32_t>(len));
-  if (tcp_client_ < 0 || !len || len > 176) return false;
-  if (tcp_tx_.size() + len + 3 > 8192) { tcp_close_client_(); return false; }
-  tcp_tx_.push_back('>');
-  tcp_tx_.push_back(static_cast<uint8_t>(len));
-  tcp_tx_.push_back(static_cast<uint8_t>(len >> 8));
-  tcp_tx_.insert(tcp_tx_.end(), data, data + len);
+  if (tcp_client_ < 0 || !tcp_tx_ || !len || len > 176) return false;
+  if (tcp_tx_size_ + len + 3 > TCP_TX_LIMIT) { tcp_close_client_(); return false; }
+  auto *frame = tcp_tx_.get() + tcp_tx_size_;
+  frame[0] = '>';
+  frame[1] = static_cast<uint8_t>(len);
+  frame[2] = static_cast<uint8_t>(len >> 8);
+  memcpy(frame + 3, data, len);
+  tcp_tx_size_ += len + 3;
   return true;
 }
 
@@ -756,9 +762,13 @@ void MeshCoreComponent::tcp_loop_() {
     return true;
   }), tcp_guests_.end());
   if (now - tcp_last_io_ >= 120000U) { tcp_close_client_(); return; }
-  if (!tcp_tx_.empty()) {
-    int n = lwip_send(tcp_client_, tcp_tx_.data(), tcp_tx_.size(), 0);
-    if (n > 0) { tcp_tx_.erase(tcp_tx_.begin(), tcp_tx_.begin() + n); tcp_last_io_ = now; }
+  if (tcp_tx_size_) {
+    int n = lwip_send(tcp_client_, tcp_tx_.get(), tcp_tx_size_, 0);
+    if (n > 0) {
+      tcp_tx_size_ -= n;
+      memmove(tcp_tx_.get(), tcp_tx_.get() + n, tcp_tx_size_);
+      tcp_last_io_ = now;
+    }
     else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { tcp_close_client_(); return; }
   }
   tcp_pump_contacts_();
@@ -988,14 +998,14 @@ void MeshCoreComponent::tcp_save_messages_() {
 }
 
 
-void MeshCoreComponent::tcp_load_contacts_() {
+bool MeshCoreComponent::tcp_load_contacts_() {
   contact_prefs_store_ = global_preferences->make_preference<ContactPrefs>(fnv1_hash("meshcore.tcp.contactprefs.v1." + storage_id()));
   ContactPrefs prefs{};
   if (contact_prefs_store_.load(&prefs) && prefs.version == 1 && prefs.manual <= 1 && prefs.max_hops <= 64 && !(prefs.flags & 0xe0))
     contact_prefs_ = prefs;
   auto restore = [&](const TcpContact &ct) {
     if (tcp_contacts_.size() >= TCP_CONTACT_LIMIT || ct.type < 1 || ct.type > 4 ||
-        !memchr(ct.name, 0, sizeof(ct.name)) || !valid_chat_text(ct.name) ||
+        !memchr(ct.name, 0, sizeof(ct.name)) || !contact_safety::valid_text(ct.name, strnlen(ct.name, sizeof(ct.name))) ||
         (ct.path_len != 0xff && !mesh::Packet::isValidPathLen(ct.path_len))) return;
     if (tcp_find_contact_(ct.key, 32) < 0) tcp_contacts_.push_back(ct);
   };
@@ -1006,50 +1016,53 @@ void MeshCoreComponent::tcp_load_contacts_() {
     size_t len = 0;
     err = nvs_get_blob(handle, key.c_str(), nullptr, &len);
     if (err == ESP_OK) {
-      if (len < 8 || len > 8 + TCP_CONTACT_LIMIT * 147) { nvs_close(handle); ESP_LOGW(TAG, "Invalid contacts snapshot size"); return; }
-      std::vector<uint8_t> data(len);
-      err = nvs_get_blob(handle, key.c_str(), data.data(), &len);
+      if (len < 8 || len > 8 + TCP_CONTACT_LIMIT * 147) { nvs_close(handle); ESP_LOGW(TAG, "Invalid contacts snapshot size"); return false; }
+      std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[len]);
+      if (!data) { nvs_close(handle); ESP_LOGE(TAG, "Contact snapshot allocation failed; NVS retained"); return false; }
+      const size_t expected = len;
+      err = nvs_get_blob(handle, key.c_str(), data.get(), &len);
       nvs_close(handle);
-      if (err != ESP_OK || len != data.size()) { ESP_LOGW(TAG, "Contacts read failed"); return; }
-      uint32_t version, count; memcpy(&version, data.data(), 4); memcpy(&count, data.data()+4, 4);
-      if (version != 2 || count > TCP_CONTACT_LIMIT) { ESP_LOGW(TAG, "Invalid contacts header"); return; }
+      if (err != ESP_OK || len != expected) { ESP_LOGW(TAG, "Contacts read failed"); return false; }
+      uint32_t version, count; memcpy(&version, data.get(), 4); memcpy(&count, data.get()+4, 4);
+      if (version != 2 || count > TCP_CONTACT_LIMIT) { ESP_LOGW(TAG, "Invalid contacts header"); return false; }
       size_t pos = 8;
-      std::vector<TcpContact> decoded;
-      decoded.reserve(count);
-      for (uint32_t i = 0; i < count; ++i) {
-        if (len - pos < 52) { ESP_LOGW(TAG, "Truncated contacts snapshot"); return; }
-        TcpContact ct{};
-        memcpy(ct.key, data.data()+pos, 32); pos += 32;
-        ct.type = data[pos++]; ct.flags = data[pos++]; ct.path_len = data[pos++];
-        const size_t namesz = data[pos++];
-        memcpy(&ct.advert_ts, data.data()+pos, 4); pos += 4;
-        memcpy(&ct.lastmod, data.data()+pos, 4); pos += 4;
-        memcpy(&ct.lat, data.data()+pos, 4); pos += 4;
-        memcpy(&ct.lon, data.data()+pos, 4); pos += 4;
-        if (ct.path_len != 0xff && !mesh::Packet::isValidPathLen(ct.path_len)) return;
-        const size_t pathsz = ct.path_len == 0xff ? 0 : (ct.path_len & 63U) * ((ct.path_len >> 6) + 1U);
-        if (namesz > 31 || pathsz > MAX_PATH_SIZE || namesz + pathsz > len-pos) return;
-        memcpy(ct.name, data.data()+pos, namesz); pos += namesz;
-        memcpy(ct.path, data.data()+pos, pathsz); pos += pathsz;
-        decoded.push_back(ct);
+      // Validate the entire snapshot before applying it, without a second table.
+      for (unsigned pass = 0; pass < 2; ++pass) {
+        pos = 8;
+        for (uint32_t i = 0; i < count; ++i) {
+          if (len - pos < 52) { ESP_LOGW(TAG, "Truncated contacts snapshot"); return false; }
+          TcpContact ct{};
+          memcpy(ct.key, data.get()+pos, 32); pos += 32;
+          ct.type = data[pos++]; ct.flags = data[pos++]; ct.path_len = data[pos++];
+          const size_t namesz = data[pos++];
+          memcpy(&ct.advert_ts, data.get()+pos, 4); pos += 4;
+          memcpy(&ct.lastmod, data.get()+pos, 4); pos += 4;
+          memcpy(&ct.lat, data.get()+pos, 4); pos += 4;
+          memcpy(&ct.lon, data.get()+pos, 4); pos += 4;
+          if (ct.path_len != 0xff && !mesh::Packet::isValidPathLen(ct.path_len)) return false;
+          const size_t pathsz = ct.path_len == 0xff ? 0 : (ct.path_len & 63U) * ((ct.path_len >> 6) + 1U);
+          if (namesz > 31 || pathsz > MAX_PATH_SIZE || namesz + pathsz > len-pos) return false;
+          memcpy(ct.name, data.get()+pos, namesz); pos += namesz;
+          memcpy(ct.path, data.get()+pos, pathsz); pos += pathsz;
+          if (pass) restore(ct);
+        }
+        if (pos != len) return false;
       }
-      if (pos != len) return;
-      // Release the serialized buffer before growing the live table.
-      std::vector<uint8_t>().swap(data);
-      tcp_contacts_.reserve(decoded.size());
-      for (const auto &ct : decoded) restore(ct);
       ESP_LOGI(TAG, "Contacts restored: %u", (unsigned)tcp_contacts_.size());
-      return;
+      return true;
     }
     nvs_close(handle);
   }
-  if (err != ESP_ERR_NVS_NOT_FOUND) { ESP_LOGW(TAG, "Contacts open failed (%d)", (int)err); return; }
+  if (err != ESP_ERR_NVS_NOT_FOUND) { ESP_LOGW(TAG, "Contacts open failed (%d)", (int)err); return false; }
   auto legacy = global_preferences->make_preference<StoredContacts>(fnv1_hash("meshcore.tcp.contacts.v1." + storage_id()));
-  std::unique_ptr<StoredContacts> rec(new StoredContacts{});
-  if (!legacy.load(rec.get()) || rec->version != 1 || rec->count > 32) return;
+  std::unique_ptr<StoredContacts> rec(new (std::nothrow) StoredContacts{});
+  if (!rec) { ESP_LOGE(TAG, "Legacy contact allocation failed; NVS retained"); return false; }
+  if (!legacy.load(rec.get())) return true;
+  if (rec->version != 1 || rec->count > 32) return false;
   for (size_t i = 0; i < rec->count; ++i) restore(rec->contacts[i]);
   tcp_contacts_changed_();
   ESP_LOGI(TAG, "Migrated %u old contacts", (unsigned)tcp_contacts_.size());
+  return true;
 }
 
 bool MeshCoreComponent::tcp_save_contact_prefs_() {
@@ -1066,56 +1079,63 @@ void MeshCoreComponent::tcp_save_contacts_() {
   if (tcp_allowed_client_.empty()) return;
   const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + storage_id()));
   // Put favourites first, then newest contacts.
-  std::vector<const TcpContact *> ordered;
-  for (const auto &ct : tcp_contacts_) ordered.push_back(&ct);
+  std::array<const TcpContact *, TCP_CONTACT_LIMIT> ordered{};
+  size_t ordered_count = 0;
+  for (const auto &ct : tcp_contacts_) ordered[ordered_count++] = &ct;
   auto protected_contact = [&](const TcpContact *ct) {
     if (ct->flags & 1) return true;
     return std::any_of(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(),
       [&](const TcpDirect &msg){ return memcmp(msg.key, ct->key, 32) == 0; });
   };
-  std::stable_sort(ordered.begin(), ordered.end(), [&](const TcpContact *a, const TcpContact *b) {
+  std::sort(ordered.begin(), ordered.begin()+ordered_count, [&](const TcpContact *a, const TcpContact *b) {
     const bool pa = protected_contact(a), pb = protected_contact(b);
     if (pa != pb) return pa;
     return a->lastmod > b->lastmod;
   });
-  std::vector<uint8_t> data(8,0);
   size_t need = 8;
-  for (const auto *ct : ordered) {
+  for (size_t i = 0; i < ordered_count; ++i) {
+    const auto *ct = ordered[i];
     need += 52 + strnlen(ct->name,31) +
         (ct->path_len == 0xff ? 0 : (ct->path_len & 63U) * ((ct->path_len >> 6) + 1U));
   }
-  data.reserve(need);
+  std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[need]{});
+  if (!data) {
+    ESP_LOGW(TAG, "Contact snapshot allocation failed; RAM/NVS retained, retry in 30 s");
+    tcp_contacts_dirty_ms_ = millis(); return;
+  }
+  size_t pos = 8;
   uint32_t version = 2, count = 0;
-  memcpy(data.data(), &version, 4);
-  std::vector<size_t> ends;
+  memcpy(data.get(), &version, 4);
+  std::array<size_t, TCP_CONTACT_LIMIT> ends{};
   auto append = [&](const void *ptr, size_t n) {
     const auto *p = static_cast<const uint8_t *>(ptr);
-    data.insert(data.end(), p, p+n);
+    memcpy(data.get()+pos, p, n); pos += n;
   };
-  for (const auto *ct : ordered) {
+  for (size_t i = 0; i < ordered_count; ++i) {
+    const auto *ct = ordered[i];
     const size_t namesz = strnlen(ct->name,31);
     const size_t pathsz = ct->path_len == 0xff ? 0 : (ct->path_len & 63U) * ((ct->path_len >> 6) + 1U);
     if (pathsz > MAX_PATH_SIZE) continue;
-    append(ct->key,32); data.push_back(ct->type); data.push_back(ct->flags);
-    data.push_back(ct->path_len); data.push_back(static_cast<uint8_t>(namesz));
+    append(ct->key,32); data[pos++] = ct->type; data[pos++] = ct->flags;
+    data[pos++] = ct->path_len; data[pos++] = static_cast<uint8_t>(namesz);
     append(&ct->advert_ts,4); append(&ct->lastmod,4); append(&ct->lat,4); append(&ct->lon,4);
     append(ct->name,namesz); append(ct->path,pathsz);
-    ++count; ends.push_back(data.size());
+    ends[count++] = pos;
   }
   const uint32_t wanted = count;
   nvs_handle_t handle;
   esp_err_t err = nvs_open("meshcore", NVS_READWRITE, &handle);
   if (err == ESP_OK) {
     for (;;) {
-      memcpy(data.data()+4,&count,4);
-      err = nvs_set_blob(handle,key.c_str(),data.data(),data.size());
+      memcpy(data.get()+4,&count,4);
+      err = nvs_set_blob(handle,key.c_str(),data.get(),pos);
       if (err == ESP_OK) { err = nvs_commit(handle); break; }
       if ((err != ESP_ERR_NVS_NOT_ENOUGH_SPACE && err != ESP_ERR_NVS_VALUE_TOO_LONG) || count == 0) break;
       // Do not deliberately truncate saved favourites.
-      const uint32_t protected_count = static_cast<uint32_t>(std::count_if(ordered.begin(),ordered.end(),protected_contact));
+      const uint32_t protected_count = static_cast<uint32_t>(std::count_if(ordered.begin(),ordered.begin()+ordered_count,protected_contact));
       if (count <= protected_count) break;
       const uint32_t trim = std::min<uint32_t>(count-protected_count, std::max<uint32_t>(1,count/4));
-      count -= trim; data.resize(count ? ends[count-1] : 8);
+      count -= trim; pos = count ? ends[count-1] : 8;
     }
     nvs_close(handle);
   }
@@ -1130,7 +1150,7 @@ void MeshCoreComponent::tcp_save_contacts_() {
 
 bool MeshCoreComponent::tcp_contact_room_() {
   if (tcp_contacts_.size() < TCP_CONTACT_LIMIT) return true;
-  if (!(contact_prefs_.flags & 1) || tcp_contact_sync_active_) return false;
+  if (contact_cache_only_ || !(contact_prefs_.flags & 1) || tcp_contact_sync_active_) return false;
   auto victim = tcp_contacts_.end();
   for (auto it = tcp_contacts_.begin(); it != tcp_contacts_.end(); ++it) {
     if (it->flags & 1) continue; // favourite
@@ -1151,18 +1171,18 @@ bool MeshCoreComponent::tcp_contact_room_() {
 void MeshCoreComponent::tcp_pump_contacts_() {
   if (!tcp_contact_sync_active_ || tcp_client_ < 0) return;
   // Keep the bulk contact stream well below the live-RX backlog cutoff.
-  for (int i=0; i<4 && tcp_tx_.size()<768 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
+  for (int i=0; i<4 && tcp_tx_size_<768 && tcp_contact_sync_pos_<tcp_contact_sync_.size(); ++i) {
     const size_t idx = tcp_contact_sync_[tcp_contact_sync_pos_];
     if (idx >= tcp_contacts_.size()) { tcp_close_client_(); return; }
     tcp_contact_frame_(3,tcp_contacts_[idx]);
     if (tcp_client_<0) return;
     ++tcp_contact_sync_pos_;
   }
-  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_.size()<768) {
+  if (tcp_contact_sync_pos_ == tcp_contact_sync_.size() && tcp_tx_size_<768) {
     uint8_t out[5]{4}; memcpy(out+1,&tcp_contact_sync_latest_,4);
     tcp_frame_(out,sizeof(out));
     tcp_contact_sync_active_=false;
-    std::vector<uint16_t>().swap(tcp_contact_sync_);
+    tcp_contact_sync_.clear();
   }
 }
 
@@ -1198,7 +1218,7 @@ void MeshCoreComponent::tcp_note_advert_path_(const mesh::Identity &id, const me
       [&](const TcpAdvertPath &p) { return memcmp(p.key, id.pub_key, 32) == 0; });
   if (it == tcp_advert_paths_.end()) {
     if (tcp_advert_paths_.size() < TCP_CONTACT_LIMIT) {
-      tcp_advert_paths_.emplace_back();
+      if (!tcp_advert_paths_.emplace_back()) return;
       it = tcp_advert_paths_.end() - 1;
     } else {
       it = std::max_element(tcp_advert_paths_.begin(), tcp_advert_paths_.end(),
@@ -1214,23 +1234,29 @@ void MeshCoreComponent::tcp_note_advert_path_(const mesh::Identity &id, const me
 void MeshCoreComponent::tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon, uint8_t hops) {
   CrashScope trace(CrashStage::ContactUpdate, type);
   if (tcp_allowed_client_.empty() || type < 1 || type > 4) return;
-  size_t n = strlen(name);
-  if (!n || n > 31 || !valid_chat_text(name)) return;
+  CrashScope validate(CrashStage::ContactValidate, type);
+  if (!name) return;
+  const size_t n = strnlen(name, 32);
+  if (!n || n > 31 || !contact_safety::valid_text(name, n)) return;
   int idx = tcp_find_contact_(id.pub_key, 32);
   bool fresh = idx < 0;
   if (fresh) {
-    const bool auto_add = (!contact_prefs_.manual || (contact_prefs_.flags & (1U << type))) &&
-        (!contact_prefs_.max_hops || hops < contact_prefs_.max_hops);
+    const bool auto_add = contact_safety::auto_add(contact_cache_only_, contact_prefs_.manual,
+        contact_prefs_.flags, type, hops, contact_prefs_.max_hops);
     if (!auto_add || !tcp_contact_room_()) {
       TcpContact discovered{}; memcpy(discovered.key,id.pub_key,32);
       discovered.type=type; discovered.advert_ts=ts; discovered.lat=lat; discovered.lon=lon;
       memcpy(discovered.name,name,n); discovered.lastmod=rtc_clock_.getCurrentTime();
+      CrashScope push(CrashStage::ContactPush, type);
       if (tcp_started_) tcp_contact_frame_(0x8a,discovered);
       return;
     }
-    tcp_contacts_.emplace_back(); idx = tcp_contacts_.size() - 1;
+    CrashScope insert(CrashStage::ContactInsert, type);
+    if (!tcp_contacts_.emplace_back()) return;
+    idx = tcp_contacts_.size() - 1;
     memcpy(tcp_contacts_[idx].key, id.pub_key, 32);
   }
+  CrashScope update(CrashStage::ContactWrite, type);
   auto &ct = tcp_contacts_[idx];
   const uint32_t now = rtc_clock_.getCurrentTime();
   // A peer that has corrected a previously future-dated advert may update.
@@ -1239,6 +1265,7 @@ void MeshCoreComponent::tcp_note_contact_(const mesh::Identity &id, uint8_t type
   memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name, n);
   ct.lastmod = rtc_clock_.getCurrentTimeUnique();
   tcp_contacts_changed_();
+  CrashScope push(CrashStage::ContactPush, type);
   if (tcp_started_) tcp_contact_frame_(0x8a, ct);
 }
 
@@ -1411,7 +1438,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       put32(36, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lat_ * 1000000.0))));
       put32(40, static_cast<uint32_t>(static_cast<int32_t>(std::lround(gps_lng_ * 1000000.0))));
     }
-    out[47] = contact_prefs_.manual; // upstream type-filtered auto-add
+    out[47] = contact_cache_only_ ? 1 : contact_prefs_.manual; // upstream type-filtered auto-add
     put32(48, static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f));
     put32(52, static_cast<uint32_t>(LORA_BW * 1000 + 0.5f));
     out[56] = LORA_SF; out[57] = LORA_CR;
@@ -1429,7 +1456,6 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (!tcp_frame_(out, 5)) break;
       if (since > rtc_clock_.getCurrentTime() + 60U) since = 0;
       tcp_contact_sync_.clear(); tcp_contact_sync_pos_ = 0;
-      tcp_contact_sync_.reserve(tcp_contacts_.size());
       for (size_t idx = 0; idx < tcp_contacts_.size(); ++idx) {
         const auto &contact = tcp_contacts_[idx];
         latest = std::max(latest, contact.lastmod);
@@ -1444,18 +1470,19 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       uint8_t type = data[33], pathlen = data[35];
       if (type < 1 || type > 4 || (pathlen != 0xff && !mesh::Packet::isValidPathLen(pathlen))) { err(6); break; }
       const size_t name_len = strnlen(reinterpret_cast<const char *>(data + base), 32);
-      std::string name(reinterpret_cast<const char *>(data + base), name_len);
-      if (name_len > 31 || !valid_chat_text(name)) { err(6); break; }
+      const char *name = reinterpret_cast<const char *>(data + base);
+      if (name_len > 31 || !contact_safety::valid_text(name, name_len)) { err(6); break; }
       int idx = tcp_find_contact_(data + 1, 32);
       if (idx < 0) {
         if (!tcp_contact_room_()) { err(3); break; }
-        tcp_contacts_.emplace_back(); idx = tcp_contacts_.size() - 1;
+        if (!tcp_contacts_.emplace_back()) { err(3); break; }
+        idx = tcp_contacts_.size() - 1;
       }
       auto &ct = tcp_contacts_[idx];
       memcpy(ct.key, data + 1, 32); ct.type = type; ct.flags = data[34]; ct.path_len = pathlen;
       memset(ct.path, 0, sizeof(ct.path));
       if (pathlen != 0xff) mesh::Packet::copyPath(ct.path, data + 36, pathlen);
-      memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name.data(), name.size());
+      memset(ct.name, 0, sizeof(ct.name)); memcpy(ct.name, name, name_len);
       memcpy(&ct.advert_ts, data + base + 32, 4);
       if (len >= base + 44) { memcpy(&ct.lat, data + base + 36, 4); memcpy(&ct.lon, data + base + 40, 4); }
       ct.lastmod = rtc_clock_.getCurrentTimeUnique(); tcp_contacts_changed_(); ok(); break;
@@ -1467,8 +1494,13 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (data[0] == 30) { tcp_contact_frame_(3, tcp_contacts_[idx]); break; }
       if (data[0] == 13) { tcp_contacts_[idx].path_len = 0xff; tcp_contacts_[idx].lastmod = rtc_clock_.getCurrentTimeUnique(); }
       else {
-        tcp_direct_inbox_.erase(std::remove_if(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(), [&](const TcpDirect &msg) { return memcmp(msg.key, tcp_contacts_[idx].key, 32) == 0; }), tcp_direct_inbox_.end());
-        tcp_contacts_.erase(tcp_contacts_.begin() + idx); tcp_messages_changed_();
+        const auto &ct = tcp_contacts_[idx];
+        const bool unread = std::any_of(tcp_direct_inbox_.begin(), tcp_direct_inbox_.end(),
+            [&](const TcpDirect &msg) { return memcmp(msg.key, ct.key, 32) == 0; });
+        if (unread || (tcp_remote_.command && millis()-tcp_remote_.started < 120000U &&
+                       memcmp(ct.key, tcp_remote_.key, 32) == 0)) { err(3); break; }
+        if (tcp_contact_sync_active_) { err(3); break; }
+        tcp_contacts_.erase(tcp_contacts_.begin() + idx);
       }
       tcp_contacts_changed_(); ok(); break;
     }
@@ -1762,7 +1794,7 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       break;
     }
     case 59:
-      out[0] = 25; out[1] = contact_prefs_.flags; out[2] = contact_prefs_.max_hops; tcp_frame_(out, 3); break;
+      out[0] = 25; out[1] = contact_cache_only_ ? 0 : contact_prefs_.flags; out[2] = contact_prefs_.max_hops; tcp_frame_(out, 3); break;
     case 60: // no app-controlled companion repeat frequencies
       out[0] = 26; tcp_frame_(out, 1); break;
     case 61: // app may confirm YAML path width, not override it
@@ -2045,7 +2077,8 @@ bool MeshCoreComponent::load_or_create_identity_() {
 void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32_t timestamp,
                                const uint8_t *app_data, size_t app_data_len) {
   CrashScope trace(CrashStage::RxAdvert, 0);
-  // Parse using the upstream AdvertDataParser so we display the name cleanly.
+  // Never enter upstream's parser until every optional field is bounded.
+  if (!contact_safety::valid_advert(app_data, app_data_len, MAX_ADVERT_DATA_SIZE)) return;
   AdvertDataParser parser(app_data, static_cast<uint8_t>(app_data_len));
   const char *name = (parser.isValid() && parser.hasName()) ? parser.getName() : "<unknown>";
   ESP_LOGD(TAG, "advert from %02x%02x%02x%02x: '%s' type=%d%s",
@@ -2950,10 +2983,10 @@ bool EsphomeMesh::forward_log_slot_() {
 
 void EsphomeMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
   if (!owner_->tcp_started_ || owner_->tcp_client_ < 0 || !raw || len <= 0) return;
-  if (len > 173 || owner_->tcp_tx_.size() > 4096) {
+  if (len > 173 || owner_->tcp_tx_size_ > 4096) {
     if (!owner_->tcp_raw_drop_reported_) {
       owner_->tcp_raw_drop_reported_ = true;
-      ESP_LOGW(TAG, "TCP live RX frame skipped: raw=%d backlog=%u", len, (unsigned)owner_->tcp_tx_.size());
+      ESP_LOGW(TAG, "TCP live RX frame skipped: raw=%d backlog=%u", len, (unsigned)owner_->tcp_tx_size_);
     }
     return;
   }
