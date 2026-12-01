@@ -26,6 +26,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional("neighbor_summary"): text_sensor.text_sensor_schema(icon="mdi:access-point-network"),
         cv.Optional("discovery_summary"): text_sensor.text_sensor_schema(icon="mdi:radar"),
         cv.Optional("radio_registers"): text_sensor.text_sensor_schema(icon="mdi:chip"),
+        cv.Optional("crash_summary"): text_sensor.text_sensor_schema(icon="mdi:alert-circle-outline"),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -49,3 +50,6 @@ async def to_code(config):
 
     if regs := config.get("radio_registers"):
         cg.add(var.set_radio_registers(await text_sensor.new_text_sensor(regs)))
+
+    if crash := config.get("crash_summary"):
+        cg.add(var.set_crash_summary(await text_sensor.new_text_sensor(crash)))

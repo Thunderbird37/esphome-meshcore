@@ -19,11 +19,117 @@
 #include <algorithm>
 #include <cstddef>
 #include <nvs.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 
 namespace esphome {
 namespace meshcore {
 
 static const char *const TAG = "meshcore";
+
+// Arduino-compatible reset breadcrumbs. No panic hooks, heap allocation, flash
+// writes or RF traffic in the recorder. RTC slow memory may survive a warm
+// reset, but not every reset type. Only the normal component task writes it.
+namespace {
+enum class CrashStage : uint32_t {
+  Idle, Startup, Clock, RadioMonitor, MeshLoop, TcpLoop, TcpCommand,
+  TcpFrame, Advert, DiscoveryStart, DiscoveryRx, RxPacket, RxAdvert,
+  RxControl, RxGroup, RxPeer, RxAnon, SaveContacts, SaveInbox, Stats, TxLog,
+  ContactUpdate, AdvertPath
+};
+constexpr uint32_t CRASH_MAGIC = 0x4d435231U;
+struct CrashBreadcrumb {
+  uint32_t magic, inverse, stage, detail, stage_ms;
+  uint32_t cmd, cmd_ms, operation, operation_ms, rx, rx_ms;
+};
+RTC_NOINIT_ATTR static volatile CrashBreadcrumb crash_crumb;
+static char crash_summary[251] = "No reset report yet";
+static bool crash_record_ready = false;
+
+const char *crash_stage_name(uint32_t v) {
+  switch (static_cast<CrashStage>(v)) {
+    case CrashStage::Idle: return "idle/outside MeshCore";
+    case CrashStage::Startup: return "startup";
+    case CrashStage::Clock: return "clock";
+    case CrashStage::RadioMonitor: return "radio monitor";
+    case CrashStage::MeshLoop: return "mesh dispatch";
+    case CrashStage::TcpLoop: return "TCP loop";
+    case CrashStage::TcpCommand: return "TCP command";
+    case CrashStage::TcpFrame: return "TCP frame";
+    case CrashStage::Advert: return "self advert";
+    case CrashStage::DiscoveryStart: return "discovery start";
+    case CrashStage::DiscoveryRx: return "discovery receive";
+    case CrashStage::RxPacket: return "RX packet";
+    case CrashStage::RxAdvert: return "RX advert";
+    case CrashStage::RxControl: return "RX control";
+    case CrashStage::RxGroup: return "RX group";
+    case CrashStage::RxPeer: return "RX peer";
+    case CrashStage::RxAnon: return "RX anonymous";
+    case CrashStage::SaveContacts: return "save contacts";
+    case CrashStage::SaveInbox: return "save inbox";
+    case CrashStage::Stats: return "publish stats";
+    case CrashStage::TxLog: return "TX completion";
+    case CrashStage::ContactUpdate: return "contact update";
+    case CrashStage::AdvertPath: return "advert path cache";
+    default: return "invalid";
+  }
+}
+class CrashScope {
+ public:
+  explicit CrashScope(CrashStage stage, uint32_t detail = 0)
+      : previous_stage_(crash_crumb.stage), previous_detail_(crash_crumb.detail),
+        previous_ms_(crash_crumb.stage_ms), active_(crash_record_ready) {
+    if (!active_) return;
+    crash_crumb.detail = detail;
+    crash_crumb.stage_ms = millis();
+    crash_crumb.stage = static_cast<uint32_t>(stage);
+  }
+  ~CrashScope() {
+    if (!active_) return;
+    crash_crumb.detail = previous_detail_;
+    crash_crumb.stage_ms = previous_ms_;
+    crash_crumb.stage = previous_stage_;
+  }
+  CrashScope(const CrashScope &) = delete;
+  CrashScope &operator=(const CrashScope &) = delete;
+ private:
+  uint32_t previous_stage_, previous_detail_, previous_ms_;
+  bool active_;
+};
+void crash_note_operation(CrashStage stage, uint32_t detail) {
+  if (!crash_record_ready) return;
+  crash_crumb.operation = (static_cast<uint32_t>(stage) << 16) | (detail & 0xffffU);
+  crash_crumb.operation_ms = millis();
+}
+void crash_begin_boot() {
+  const auto reason = esp_reset_reason();
+  const bool abnormal = reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+                        reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT;
+  if (abnormal && crash_crumb.magic == CRASH_MAGIC && crash_crumb.inverse == ~CRASH_MAGIC &&
+      crash_crumb.stage <= static_cast<uint32_t>(CrashStage::AdvertPath)) {
+    snprintf(crash_summary, sizeof(crash_summary),
+             "reset=%u stage=%s detail=0x%lx at=%lums; last TCP=0x%lx at=%lums; op=%s/%lu at=%lums; last RX=0x%lx at=%lums",
+             (unsigned) reason, crash_stage_name(crash_crumb.stage), (unsigned long)crash_crumb.detail,
+             (unsigned long)crash_crumb.stage_ms, (unsigned long)crash_crumb.cmd,
+             (unsigned long)crash_crumb.cmd_ms, crash_stage_name(crash_crumb.operation >> 16),
+             (unsigned long)(crash_crumb.operation & 0xffffU), (unsigned long)crash_crumb.operation_ms,
+             (unsigned long)crash_crumb.rx, (unsigned long)crash_crumb.rx_ms);
+    ESP_LOGW(TAG, "Previous boot breadcrumbs (not a stacktrace): %s", crash_summary);
+  } else {
+    snprintf(crash_summary, sizeof(crash_summary), "reset=%u; %s", (unsigned)reason,
+             abnormal ? "no valid retained breadcrumbs" : "no panic/watchdog report for previous boot");
+  }
+  // Invalidate before initialization; publish the magic last.
+  crash_crumb.magic = 0;
+  crash_crumb.stage = 0; crash_crumb.detail = 0; crash_crumb.stage_ms = 0;
+  crash_crumb.cmd = 0xff; crash_crumb.cmd_ms = 0;
+  crash_crumb.operation = 0; crash_crumb.operation_ms = 0;
+  crash_crumb.rx = 0; crash_crumb.rx_ms = 0;
+  crash_crumb.inverse = ~CRASH_MAGIC;
+  crash_crumb.magic = CRASH_MAGIC;
+  crash_record_ready = true;
+}
+}  // namespace
 
 // Pool of packet buffers shared by the mesh stack.  Increased from the
 // default 16 to accommodate higher traffic loads (periodic self-adverts,
@@ -75,6 +181,8 @@ void RadioRxDiagnostics::record(int16_t error, bool starting) {
 // ---- MeshCoreComponent ----
 
 void MeshCoreComponent::setup() {
+  crash_begin_boot();
+  if (last_message_sensor_) last_message_sensor_->publish_crash_summary(crash_summary);
   this->startup_ms_ = millis();
 #ifdef USE_WIFI
   if (wifi::global_wifi_component != nullptr) {
@@ -87,6 +195,7 @@ void MeshCoreComponent::setup() {
 }
 
 void MeshCoreComponent::start_mesh_() {
+  CrashScope trace(CrashStage::Startup);
   ESP_LOGCONFIG(TAG, "Setting up MeshCore hub '%s'...", this->node_name_.c_str());
 
   this->board_.begin();
@@ -278,12 +387,11 @@ void MeshCoreComponent::loop() {
     this->rtc_clock_.tick();
     return;
   }
-  this->poll_clock_();
-  this->update_radio_reference_();
-  this->poll_radio_monitor_();
-  this->mesh_->loop();
+  { CrashScope trace(CrashStage::Clock); this->poll_clock_(); }
+  { CrashScope trace(CrashStage::RadioMonitor); this->update_radio_reference_(); this->poll_radio_monitor_(); }
+  { CrashScope trace(CrashStage::MeshLoop); this->mesh_->loop(); }
   this->rtc_clock_.tick();
-  this->tcp_loop_();
+  { CrashScope trace(CrashStage::TcpLoop); this->tcp_loop_(); }
   if (tcp_contacts_dirty_ && millis() - tcp_contacts_dirty_ms_ >= 30000U) tcp_save_contacts_();
   if (tcp_messages_dirty_ && millis() - tcp_messages_dirty_ms_ >= (tcp_messages_retry_ ? 60000U : 30000U)) tcp_save_messages_();
 
@@ -314,6 +422,7 @@ void MeshCoreComponent::loop() {
 
 void MeshCoreComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "MeshCore:");
+  ESP_LOGCONFIG(TAG, "  Previous boot: %s", crash_summary);
   ESP_LOGCONFIG(TAG, "  Node name: %s", this->node_name_.c_str());
   ESP_LOGCONFIG(TAG, "  Storage ID: %s", this->storage_id().c_str());
   ESP_LOGCONFIG(TAG, "  Originated flood path hash size: %u bytes", (unsigned)path_hash_size_);
@@ -483,6 +592,7 @@ void MeshCoreComponent::tcp_close_() {
 void MeshCoreComponent::on_shutdown() { if (tcp_contacts_dirty_) tcp_save_contacts_(); if (tcp_messages_dirty_) tcp_save_messages_(); tcp_close_(); }
 
 bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
+  CrashScope trace(CrashStage::TcpFrame, static_cast<uint32_t>(len));
   if (tcp_client_ < 0 || !len || len > 176) return false;
   if (tcp_tx_.size() + len + 3 > 8192) { tcp_close_client_(); return false; }
   tcp_tx_.push_back('>');
@@ -800,6 +910,7 @@ void MeshCoreComponent::tcp_load_messages_() {
 }
 
 void MeshCoreComponent::tcp_save_messages_() {
+  CrashScope trace(CrashStage::SaveInbox, 0);
   if (!tcp_persist_messages_) return;
   const std::string key = std::to_string(fnv1_hash("meshcore.tcp.inbox.v3." + storage_id()));
   constexpr size_t meta = offsetof(StoredMessage, text);
@@ -951,6 +1062,7 @@ void MeshCoreComponent::tcp_contacts_changed_() {
 }
 
 void MeshCoreComponent::tcp_save_contacts_() {
+  CrashScope trace(CrashStage::SaveContacts, 0);
   if (tcp_allowed_client_.empty()) return;
   const std::string key = std::to_string(fnv1_hash("meshcore.tcp.contacts.v2." + storage_id()));
   // Put favourites first, then newest contacts.
@@ -1079,6 +1191,7 @@ void MeshCoreComponent::tcp_contact_frame_(uint8_t code, const TcpContact &ct) {
 }
 
 void MeshCoreComponent::tcp_note_advert_path_(const mesh::Identity &id, const mesh::Packet *packet) {
+  CrashScope trace(CrashStage::AdvertPath, 0);
   if (tcp_allowed_client_.empty() || !mesh::Packet::isValidPathLen(packet->path_len)) return;
   const uint32_t now = millis();
   auto it = std::find_if(tcp_advert_paths_.begin(), tcp_advert_paths_.end(),
@@ -1099,6 +1212,7 @@ void MeshCoreComponent::tcp_note_advert_path_(const mesh::Identity &id, const me
 }
 
 void MeshCoreComponent::tcp_note_contact_(const mesh::Identity &id, uint8_t type, const char *name, uint32_t ts, int32_t lat, int32_t lon, uint8_t hops) {
+  CrashScope trace(CrashStage::ContactUpdate, type);
   if (tcp_allowed_client_.empty() || type < 1 || type > 4) return;
   size_t n = strlen(name);
   if (!n || n > 31 || !valid_chat_text(name)) return;
@@ -1265,6 +1379,9 @@ void MeshCoreComponent::tcp_peer_data_(mesh::Packet *packet, int index, const ui
 
 
 void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
+  if (!data || !len) return;
+  CrashScope trace(CrashStage::TcpCommand, data[0]);
+  if (crash_record_ready) { crash_crumb.cmd = data[0]; crash_crumb.cmd_ms = millis(); }
   uint8_t out[176]{};
   ESP_LOGD(TAG, "TCP companion command: 0x%02x (%u bytes)", (unsigned) data[0], (unsigned) len);
   auto err = [&](uint8_t code) {
@@ -1834,6 +1951,8 @@ bool MeshCoreComponent::test_advert(bool flood, const std::string &scope_name) {
 }
 
 bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope) {
+  CrashScope trace(CrashStage::Advert, flood ? 1U : 0U);
+  crash_note_operation(CrashStage::Advert, flood ? 1U : 0U);
   if (!this->ready_ || !this->mesh_ || rf_active_ || rf_requested_) return false;
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
@@ -1925,6 +2044,7 @@ bool MeshCoreComponent::load_or_create_identity_() {
 
 void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32_t timestamp,
                                const uint8_t *app_data, size_t app_data_len) {
+  CrashScope trace(CrashStage::RxAdvert, 0);
   // Parse using the upstream AdvertDataParser so we display the name cleanly.
   AdvertDataParser parser(app_data, static_cast<uint8_t>(app_data_len));
   const char *name = (parser.isValid() && parser.hasName()) ? parser.getName() : "<unknown>";
@@ -1944,6 +2064,7 @@ void EsphomeMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, u
 }
 
 void EsphomeMesh::onControlDataRecv(mesh::Packet *packet) {
+  CrashScope trace(CrashStage::RxControl, 0);
   // Native companion applications maintain their own discovery tags.
   // Mirror the original 0x8e push independently of the HA scan filter.
   if (owner_->tcp_started_ && packet->payload_len <= 172) {
@@ -1966,6 +2087,8 @@ bool MeshCoreComponent::discover_repeaters() {
 }
 
 bool MeshCoreComponent::start_discovery_(const uint8_t *payload, size_t len, bool from_app) {
+  CrashScope trace(CrashStage::DiscoveryStart, from_app ? 1U : 0U);
+  crash_note_operation(CrashStage::DiscoveryStart, from_app ? 1U : 0U);
   if (!ready_ || !mesh_ || rf_active_ || rf_requested_ || (len != 6 && len != 10) ||
       (payload[0] != 0x80 && payload[0] != 0x81) || !payload[1]) return false;
   uint32_t now = millis();
@@ -2004,6 +2127,7 @@ void MeshCoreComponent::publish_discovery_() {
 }
 
 void MeshCoreComponent::receive_control_(mesh::Packet *packet) {
+  CrashScope trace(CrashStage::DiscoveryRx, 0);
   // MeshCore v1.17.1 control discovery is zero-hop and unauthenticated.
   if (!packet || !packet->isRouteDirect() || packet->getPathHashCount() != 0 ||
       packet->hasTransportCodes() || packet->payload_len < 6) return;
@@ -2070,6 +2194,7 @@ void MeshCoreComponent::receive_control_(mesh::Packet *packet) {
 
 void EsphomeMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret,
                                  const mesh::Identity &sender, uint8_t *data, size_t len) {
+  CrashScope trace(CrashStage::RxAnon, 0);
   if (len >= 6 && packet->isRouteDirect() && packet->getPathHashCount() == 0 &&
       !packet->hasTransportCodes() && data[4] >= 1 && data[4] <= 3 &&
       mesh::Packet::isValidPathLen(data[5]) && (data[5] & 63U) == 0) {
@@ -2215,6 +2340,7 @@ void EsphomeMesh::onAckRecv(mesh::Packet *packet, uint32_t ack_crc) {
 }
 
 void EsphomeMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int idx, const uint8_t *secret, uint8_t *data, size_t len) {
+  CrashScope trace(CrashStage::RxPeer, type);
   if (idx < 0 || idx >= peer_match_count_) return;
   int match = peer_matches_[idx];
   if (match <= -2) {
@@ -2697,6 +2823,8 @@ void MeshCoreComponent::poll_radio_monitor_() {
 }
 
 void MeshCoreComponent::publish_stats_() {
+  CrashScope trace(CrashStage::Stats, 0);
+  if (last_message_sensor_) last_message_sensor_->publish_crash_summary(crash_summary);
   const uint32_t now = millis();
   const uint32_t elapsed = now - last_stats_ms_;
   const uint32_t tx = mesh_->getTotalAirTime();
@@ -2841,6 +2969,10 @@ void EsphomeMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) 
 }
 
 mesh::DispatcherAction EsphomeMesh::onRecvPacket(mesh::Packet *packet) {
+  const uint32_t rx_meta = (static_cast<uint32_t>(packet->getPayloadType()) << 16) |
+      (static_cast<uint32_t>(packet->getPathHashSize()) << 8) | packet->getPathHashCount();
+  CrashScope trace(CrashStage::RxPacket, rx_meta);
+  if (crash_record_ready) { crash_crumb.rx = rx_meta; crash_crumb.rx_ms = millis(); }
   if (!owner_->is_repeater()) return mesh::Mesh::onRecvPacket(packet);
   ++fwd_rx_;
   const auto type = packet->getPayloadType();
@@ -2877,6 +3009,7 @@ mesh::DispatcherAction EsphomeMesh::onRecvPacket(mesh::Packet *packet) {
 }
 
 void EsphomeMesh::log_forward_tx_(mesh::Packet *packet, int len, bool success) {
+  CrashScope trace(CrashStage::TxLog, success ? 1U : 0U);
   if (!owner_->is_repeater()) return;
   const bool flood = packet->isRouteFlood();
   const uint8_t hops = packet->getPathHashCount();
@@ -2928,6 +3061,7 @@ void EsphomeMesh::log_forward_summary_() {
 
 void EsphomeMesh::onGroupDataRecv(mesh::Packet *packet, uint8_t type,
                                   const mesh::GroupChannel &channel, uint8_t *data, size_t len) {
+  CrashScope trace(CrashStage::RxGroup, type);
   if (type != PAYLOAD_TYPE_GRP_TXT) {
     return;  // ignore opaque group datagrams for now
   }

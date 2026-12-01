@@ -205,6 +205,8 @@ class MeshCoreTextSensor : public Component {
   void set_neighbor_summary(text_sensor::TextSensor *s) { neighbor_summary_ = s; }
   void set_discovery_summary(text_sensor::TextSensor *s) { discovery_summary_ = s; }
   void set_radio_registers(text_sensor::TextSensor *s) { radio_registers_ = s; }
+  void set_crash_summary(text_sensor::TextSensor *s) { crash_summary_ = s; }
+  void publish_crash_summary(const std::string &v) { if (crash_summary_) crash_summary_->publish_state(v); }
   void publish_radio_registers(const std::string &v) { if (radio_registers_) radio_registers_->publish_state(v); }
   void publish_discovery_summary(const std::string &v) { if (discovery_summary_) discovery_summary_->publish_state(v); }
   void publish_neighbor_summary(const std::string &v) { if (neighbor_summary_) neighbor_summary_->publish_state(v); }
@@ -219,6 +221,7 @@ class MeshCoreTextSensor : public Component {
   text_sensor::TextSensor *neighbor_summary_{nullptr};
   text_sensor::TextSensor *discovery_summary_{nullptr};
   text_sensor::TextSensor *radio_registers_{nullptr};
+  text_sensor::TextSensor *crash_summary_{nullptr};
 };
 
 /// Bundle of optional numeric sensors exposed by the meshcore hub.
