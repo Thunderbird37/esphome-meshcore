@@ -352,6 +352,8 @@ class MeshCoreComponent : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
+  void set_storage_id(const std::string &id) { this->storage_id_ = id; }
+  const std::string &storage_id() const { return storage_id_.empty() ? node_name_ : storage_id_; }
   void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
   void set_tcp_channel_edits(bool enabled) { tcp_channel_edits_ = enabled; }
   void set_tcp_persist_messages(bool enabled) { tcp_persist_messages_ = enabled; }
@@ -563,6 +565,8 @@ class MeshCoreComponent : public Component {
   sensor::Sensor *telemetry_temperature_{nullptr}, *telemetry_humidity_{nullptr}, *telemetry_pressure_{nullptr};
 
    std::string node_name_{"esphome-mesh"};
+   // Stable namespace for all existing MeshCore preferences; empty preserves legacy behaviour.
+   std::string storage_id_;
    bool repeater_{false};
    uint8_t flood_max_{16}, flood_max_unscoped_{5}, flood_max_advert_{5};
    std::vector<TransportKey> region_keys_;

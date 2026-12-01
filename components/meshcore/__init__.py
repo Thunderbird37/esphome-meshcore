@@ -150,6 +150,14 @@ CONF_SPREADING_FACTOR = "spreading_factor"
 CONF_CODING_RATE = "coding_rate"
 CONF_TX_POWER = "tx_power"
 CONF_NODE_NAME = "node_name"
+CONF_STORAGE_ID = "storage_id"
+
+
+def _validate_storage_id(value):
+    value = cv.string_strict(value)
+    if not value.strip() or not 1 <= len(value.encode("utf-8")) <= 31 or "\x00" in value:
+        raise cv.Invalid("storage_id must be 1–31 UTF-8 bytes, not blank or contain NUL")
+    return value
 CONF_BATTERY_PIN = "battery_pin"
 CONF_CHANNELS = "channels"
 CONF_CHANNEL = "channel"
@@ -412,6 +420,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_TXEN_PIN): pins.internal_gpio_output_pin_number,
             cv.Optional(CONF_RF_SWITCH_INVERTED, default=False): cv.boolean,
             cv.Optional(CONF_NODE_NAME, default="esphome-mesh"): cv.string_strict,
+            cv.Optional(CONF_STORAGE_ID): _validate_storage_id,
             cv.Optional(CONF_ROLE, default="companion"): cv.enum(ROLES, lower=True),
             cv.Optional(CONF_TCP_COMPANION): cv.Schema({
                 cv.Required("allowed_client"): _tcp_client_ip,
@@ -465,6 +474,8 @@ async def to_code(config):
     await cg.register_component(var, config)
 
     cg.add(var.set_node_name(config[CONF_NODE_NAME]))
+    if CONF_STORAGE_ID in config:
+        cg.add(var.set_storage_id(config[CONF_STORAGE_ID]))
     cg.add(var.set_build_epoch(int(pytime.time())))
     if "time_id" in config:
         cg.add(var.set_time_source(await cg.get_variable(config["time_id"])))
