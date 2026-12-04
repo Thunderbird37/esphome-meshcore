@@ -24,7 +24,7 @@ No BLE Companion interface, full upstream Companion command set, room-server imp
 
 ## Installation
 
-Requires ESP32 with the Arduino framework and PlatformIO toolchain. The code uses the pinned MeshCore `companion-v1.17.1` and RadioLib commit `6d8934836678d8894e3d556550475b37dce3e2b6`. Do not also configure ESPHome SPI or a native LoRa component for the same radio. Use a suitable antenna and power supply.
+Requires ESP32 with the Arduino framework and PlatformIO toolchain. The code uses the pinned MeshCore `companion-v1.19.0` and RadioLib 7.8.1 (commit `2325a38a89dd0f0e402c19f67fe910111da1e246`). This is a core-library upgrade, not the upstream standalone repeater/companion firmware. Custom TCP commands, storage, and access policy remain component-owned. Compile and verify on hardware before OTA. Do not also configure ESPHome SPI or a native LoRa component for the same radio. Use a suitable antenna and power supply.
 
 ```yaml
 esp32:

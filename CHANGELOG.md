@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — December 2026
+
+- Upgrade the MeshCore core library to `companion-v1.19.0` and match upstream RadioLib 7.8.1. Extend the ESPHome target compatibility shim for CommonRadioPrefs without enabling its CLI. Upstream core ACK timing, ciphertext validation, CRC handling and flood policy changes are inherited; standalone repeater/companion role features are not automatically imported. No intentional changes to component-owned identity, NVS formats, TCP permissions, or YAML RF settings. CI and hardware/OTA verification required.
+
 ## Unreleased — November 2026
 
 - Pin MeshCore and RadioLib compatibility; add ESP32 PlatformIO/Arduino compatibility shim and external RF-switch configuration.

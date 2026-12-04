@@ -638,13 +638,10 @@ async def to_code(config):
     cg.add_platformio_option(
         "lib_deps",
         [
-            # Pin the compatible release before CommonRadioPrefs introduced target.h.
-            "https://github.com/meshcore-dev/MeshCore.git#companion-v1.17.1",
-            # Pin the exact RadioLib commit upstream MeshCore v1.17.x builds
-            # against (see its platformio.ini). A loose ^7.6.0 can resolve to
-            # a 7.6.x build that lacks APIs MeshCore's CustomSX126x/CustomSX1276
-            # radio helpers rely on, so match upstream for reproducibility.
-            "https://github.com/jgromes/RadioLib.git#6d8934836678d8894e3d556550475b37dce3e2b6",
+            # MeshCore 1.19.0 (companion and repeater share this core).
+            "https://github.com/meshcore-dev/MeshCore.git#companion-v1.19.0",
+            # Match the exact RadioLib 7.8.1 release used by upstream.
+            "https://github.com/jgromes/RadioLib.git#2325a38a89dd0f0e402c19f67fe910111da1e246",
             "rweather/Crypto@^0.4.0",
             "adafruit/RTClib@^2.1.3",
             "melopero/Melopero RV3028@^1.1.0",

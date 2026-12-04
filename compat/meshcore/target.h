@@ -1,5 +1,5 @@
 #pragma once
-// MeshCore v1.17.1 ESP32Board.cpp expects firmware-owned board globals.
+// MeshCore ESP32Board and CommonRadioPrefs expect firmware-owned board globals.
 // ESPHome owns the radio and sensor lifecycle instead.
 #include <helpers/radiolib/RadioLibWrappers.h>
 #include <helpers/SensorManager.h>
@@ -9,6 +9,14 @@ struct RadioDriver {
   RadioLibWrapper *wrapper = nullptr;
   void powerOff() {
     if (wrapper != nullptr) wrapper->powerOff();
+  }
+  // Compatibility for upstream CommonRadioPrefs; this component does not
+  // instantiate that CLI or expose its write commands.
+  bool setRxBoostedGainMode(bool enabled) {
+    return wrapper != nullptr && wrapper->setRxBoostedGainMode(enabled);
+  }
+  void setTxPower(int8_t dbm) {
+    if (wrapper != nullptr) wrapper->setTxPower(dbm);
   }
 };
 inline RadioDriver radio_driver;
