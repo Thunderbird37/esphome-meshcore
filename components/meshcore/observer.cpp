@@ -209,7 +209,7 @@ void Observer::run() {
     connected_.store(false);
     failed_.store(false);
     auto client = esp_mqtt_client_init(&cfg);
-    bool started = client && esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, event, this) == ESP_OK &&
+    bool started = client && esp_mqtt_client_register_event(client, MQTT_EVENT_ANY, event, this) == ESP_OK &&
         esp_mqtt_client_start(client) == ESP_OK;
     const uint32_t created = monotonic_ms();
     if (started) {
