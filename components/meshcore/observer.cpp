@@ -2,6 +2,8 @@
 #ifdef USE_MESHCORE_OBSERVER
 
 #include "observer_wire.h"
+#include "contact_safety.h"
+#include <helpers/AdvertDataHelpers.h>
 #include "esphome/core/log.h"
 #include <Packet.h>
 #include <esp_crt_bundle.h>
@@ -100,6 +102,11 @@ void Observer::event(void *arg, esp_event_base_t, int32_t event_id, void *data) 
     case MQTT_EVENT_CONNECTED:
       self->connected_.store(true);
       break;
+    case MQTT_EVENT_PUBLISHED:
+      // Only our TX advertisements use QoS 1; PUBACK is transport confirmation,
+      // not confirmation of ingestion by the Analyzer application.
+      ESP_LOGI(TAG, "Own TX advert acknowledged by MQTT broker");
+      break;
     case MQTT_EVENT_DISCONNECTED:
       self->connected_.store(false);
       self->failed_.store(true);
@@ -147,7 +154,18 @@ std::string Observer::packet(const Record &r) const {
   uint8_t hash[MAX_HASH_SIZE]{};
   packet.calculatePacketHash(hash);
   static constexpr const char *routes[]{"F", "F", "D", "T"};
-  std::string json = "{\"origin\":" + ow::quote(name_) + ",\"origin_id\":" + ow::quote(pubkey_) +
+  std::string origin = name_;
+  if (r.tx) {
+    constexpr size_t advert_prefix = PUB_KEY_SIZE + 4 + 64;
+    if (f.type != PAYLOAD_TYPE_ADVERT || packet.payload_len <= advert_prefix ||
+        memcmp(packet.payload, identity_->pub_key, PUB_KEY_SIZE) != 0 ||
+        !contact_safety::valid_advert(packet.payload + advert_prefix,
+            packet.payload_len - advert_prefix, MAX_ADVERT_DATA_SIZE)) return "";
+    AdvertDataParser advert(packet.payload + advert_prefix, uint8_t(packet.payload_len - advert_prefix));
+    if (!advert.isValid() || !advert.hasName()) return "";
+    origin = advert.getName();  // snapshot the actual signed name, not the boot-time label
+  }
+  std::string json = "{\"origin\":" + ow::quote(origin) + ",\"origin_id\":" + ow::quote(pubkey_) +
       ",\"type\":\"PACKET\",\"direction\":" + ow::quote(r.tx ? "tx" : "rx") + ",\"timestamp\":" +
       ow::quote(time_string(r.epoch, "%Y-%m-%dT%H:%M:%SZ")) +
       ",\"time\":" + ow::quote(time_string(r.epoch, "%H:%M:%S")) +
@@ -157,8 +175,9 @@ std::string Observer::packet(const Record &r) const {
       ",\"route\":" + ow::quote(routes[f.route]) +
       ",\"payload_len\":" + ow::quote(std::to_string(f.payload_len)) +
       ",\"raw\":" + ow::quote(ow::hex(r.raw, r.len)) +
-      ",\"hash\":" + ow::quote(ow::hex(hash, sizeof(hash))) +
-      ",\"SNR\":" + ow::quote(decimal(r.snr)) + ",\"RSSI\":" + ow::quote(decimal(r.rssi));
+      ",\"hash\":" + ow::quote(ow::hex(hash, sizeof(hash)));
+  // Match upstream MQTTMessageBuilder: TX has no receive signal measurements.
+  if (!r.tx) json += ",\"SNR\":" + ow::quote(decimal(r.snr)) + ",\"RSSI\":" + ow::quote(decimal(r.rssi));
   if (f.route == 2 || f.route == 3) {
     std::string path;
     for (unsigned i = 0; i < f.count; ++i) {
@@ -234,9 +253,12 @@ void Observer::run() {
           if (xQueueReceive(queue_, &r, pdMS_TO_TICKS(250)) == pdTRUE) {
             const std::string json = packet(r);
             if (json.empty()) { ++dropped_; continue; }
-            if (!publish(client, packet_topic, json)) { ++dropped_; break; }
+            if (r.tx) {
+              if (!connected_.load() || esp_mqtt_client_publish(client, packet_topic.c_str(),
+                      json.c_str(), int(json.size()), 1, 0) < 0) { ++dropped_; break; }
+              ESP_LOGI(TAG, "Own TX advert submitted to MQTT (QoS 1)");
+            } else if (!publish(client, packet_topic, json)) { ++dropped_; break; }
             ++published_;
-            if (r.tx) ESP_LOGI(TAG, "Own TX advert published to MQTT");
           }
         }
         if (connected_.load()) publish(client, status_topic, status("offline", uint32_t(std::time(nullptr))));
