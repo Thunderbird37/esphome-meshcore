@@ -704,6 +704,10 @@ async def to_code(config):
     # MeshCore ESP32Board.cpp expects target.h from a standalone board variant.
     compat_path = Path(__file__).resolve().parent.parent.parent / "compat" / "meshcore"
     cg.add_build_flag(f'-I"{compat_path}"')
+    # Arduino 4 / ESP-IDF 6 no longer provide ::time transitively in Arduino.h.
+    # Force the missing standard declaration into C++ library translation units,
+    # without affecting C or assembler sources.
+    cg.add_build_flag(f'-include "{compat_path / "time_compat.h"}"')
 
     # Re-enable the Arduino bundled libraries we need. Since ESPHome
     # 2026.2 the ESP32 Arduino build disables all of them by default and
