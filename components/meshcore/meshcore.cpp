@@ -415,6 +415,12 @@ void MeshCoreComponent::loop() {
   { CrashScope trace(CrashStage::MeshLoop); this->mesh_->loop(); }
   this->rtc_clock_.tick();
   { CrashScope trace(CrashStage::TcpLoop); this->tcp_loop_(); }
+#if defined(USE_MESHCORE_OBSERVER) && defined(USE_TIME) && defined(USE_WIFI)
+  if (observer_.enabled() && clock_from_source_ && time_source_ && time_source_->now().is_valid() &&
+      wifi::global_wifi_component && wifi::global_wifi_component->is_connected()) {
+    observer_.start(mesh_->self_id, node_name_, firmware_version_, build_epoch_ - 86400U);
+  }
+#endif
   if (tcp_contacts_dirty_ && millis() - tcp_contacts_dirty_ms_ >= 30000U) tcp_save_contacts_();
   if (tcp_messages_dirty_ && millis() - tcp_messages_dirty_ms_ >= (tcp_messages_retry_ ? 60000U : 30000U)) tcp_save_messages_();
 
@@ -593,7 +599,14 @@ void MeshCoreComponent::tcp_close_() {
   tcp_server_ = -1;
 }
 
-void MeshCoreComponent::on_shutdown() { if (tcp_contacts_dirty_) tcp_save_contacts_(); if (tcp_messages_dirty_) tcp_save_messages_(); tcp_close_(); }
+void MeshCoreComponent::on_shutdown() {
+#ifdef USE_MESHCORE_OBSERVER
+  observer_.shutdown();
+#endif
+  if (tcp_contacts_dirty_) tcp_save_contacts_();
+  if (tcp_messages_dirty_) tcp_save_messages_();
+  tcp_close_();
+}
 
 bool MeshCoreComponent::tcp_frame_(const uint8_t *data, size_t len) {
   CrashScope trace(CrashStage::TcpFrame, static_cast<uint32_t>(len));
@@ -2982,6 +2995,9 @@ bool EsphomeMesh::forward_log_slot_() {
 }
 
 void EsphomeMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
+#ifdef USE_MESHCORE_OBSERVER
+  owner_->observer_.capture(snr, rssi, raw, len);
+#endif
   if (!owner_->tcp_started_ || owner_->tcp_client_ < 0 || !raw || len <= 0) return;
   if (len > 173 || owner_->tcp_tx_size_ > 4096) {
     if (!owner_->tcp_raw_drop_reported_) {

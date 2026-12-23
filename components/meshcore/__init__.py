@@ -54,6 +54,27 @@ MeshCoreMessageTrigger = meshcore_ns.class_("MeshCoreMessageTrigger", automation
 CONF_RADIO = "radio"
 CONF_ROLE = "role"
 CONF_TCP_COMPANION = "tcp_companion"
+CONF_MQTT_OBSERVER = "mqtt_observer"
+
+
+def _observer_iata(value):
+    value = cv.string_strict(value).upper()
+    if not re.fullmatch(r"[A-Z]{3}", value):
+        raise cv.Invalid("Observer IATA must be three ASCII letters")
+    return value
+
+
+def _observer_host(value):
+    value = cv.string_strict(value).lower()
+    if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", value):
+        raise cv.Invalid("Observer broker must be a DNS hostname (WSS port 443, /mqtt)")
+    return value
+
+
+def _validate_observer(config):
+    if CONF_MQTT_OBSERVER in config and "time_id" not in config:
+        raise cv.Invalid("mqtt_observer requires a trusted ESPHome time_id (SNTP or Home Assistant)")
+    return config
 
 
 def _tcp_client_ip(value):
@@ -429,6 +450,10 @@ CONFIG_SCHEMA = cv.All(
                 cv.Optional("persist_messages", default=False): cv.boolean,
                 cv.Optional("contact_cache_only", default=False): cv.boolean,
             }),
+            cv.Optional(CONF_MQTT_OBSERVER): cv.Schema({
+                cv.Required("iata"): _observer_iata,
+                cv.Optional("broker", default="mqtt.meshcore-analyzer.eu"): _observer_host,
+            }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional("telemetry"): cv.Schema({
                 cv.Optional("temperature"): cv.use_id(sensor.Sensor),
@@ -465,6 +490,7 @@ CONFIG_SCHEMA = cv.All(
     _validate_framework,
     _validate_radio_pins,
     _validate_tcp,
+    _validate_observer,
     _validate_channel_scopes,
     _validate_advert_intervals,
 )
@@ -487,6 +513,22 @@ async def to_code(config):
         cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
         cg.add(var.set_tcp_persist_messages(tcp["persist_messages"]))
         cg.add(var.set_contact_cache_only(tcp["contact_cache_only"]))
+    if observer := config.get(CONF_MQTT_OBSERVER):
+        from esphome.components.esp32 import (
+            add_idf_component, add_idf_sdkconfig_option, idf_version,
+            include_builtin_idf_component, request_tls, require_certificate_bundle,
+        )
+        if idf_version() >= cv.Version(6, 0, 0):
+            add_idf_component(name="espressif/mqtt", ref="1.0.0")
+        else:
+            include_builtin_idf_component("mqtt")
+        request_tls()
+        require_certificate_bundle()
+        for option in ("CONFIG_WS_TRANSPORT", "CONFIG_MQTT_TRANSPORT_WEBSOCKET",
+                       "CONFIG_MQTT_TRANSPORT_WEBSOCKET_SECURE", "CONFIG_MQTT_TRANSPORT_SSL"):
+            add_idf_sdkconfig_option(option, True)
+        cg.add_define("USE_MESHCORE_OBSERVER")
+        cg.add(var.set_mqtt_observer(observer["iata"], observer["broker"]))
     if telem := config.get("telemetry"):
         for name in ("temperature", "humidity", "pressure"):
             if name in telem:

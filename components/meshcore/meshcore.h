@@ -2,6 +2,7 @@
 
 #include <memory>
 #include "contact_safety.h"
+#include "observer.h"
 #include <string>
 #include <vector>
 #include <esp_timer.h>
@@ -356,6 +357,9 @@ class MeshCoreComponent : public Component {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
+#ifdef USE_MESHCORE_OBSERVER
+  void set_mqtt_observer(const std::string &iata, const std::string &host) { observer_.configure(iata, host); }
+#endif
   void set_storage_id(const std::string &id) { this->storage_id_ = id; }
   const std::string &storage_id() const { return storage_id_.empty() ? node_name_ : storage_id_; }
   void set_tcp_companion(const std::string &client, uint16_t port) { tcp_allowed_client_ = client; tcp_port_ = port; }
@@ -615,6 +619,9 @@ class MeshCoreComponent : public Component {
   // wins over whatever's cached in NVS.
   std::string static_identity_hex_;
   std::string remote_password_;
+#ifdef USE_MESHCORE_OBSERVER
+  Observer observer_;
+#endif
   ESPPreferenceObject remote_login_pref_;
   uint32_t remote_login_highwater_{0};
 

@@ -22,6 +22,21 @@ An ESPHome external component for running a [MeshCore](https://github.com/meshco
 
 No BLE Companion interface, full upstream Companion command set, room-server implementation, persistent full chat history, or global topology map. Incoming remote administration is read-only: no remote reboot/configuration/CLI execution. TCP protocol level 8 is advertised for supported commands; not full upstream v13 compatibility.
 
+## MQTT observer (experimental, opt-in)
+
+```yaml
+# Add to an existing meshcore block; time_id must reference a trusted ESPHome time source.
+meshcore:
+  time_id: my_clock
+  mqtt_observer:
+    iata: AMS
+    broker: mqtt.meshcore-analyzer.eu
+```
+
+This publishes received raw mesh packets (including ciphertext and RF metadata) and observer status to `meshcore/<IATA>/<PUBLIC_KEY>/packets` and `/status`. Public and hashtag payloads may be decryptable by third parties. Enable only if you intend to contribute this traffic to that external broker. No decrypted content, channel keys, or private identity key is exported. Only one WSS broker on port 443, path `/mqtt`, is supported. Server certificates and hostnames are verified against the ESP-IDF root bundle. The existing mesh identity signs the MeshCore v1 JWT-style token; fresh credentials are created on reconnect and a session is renewed before the one-hour token expires. No MQTT subscription, mesh injection or new RF transmissions.
+
+A bounded eight-packet queue and separate low-priority worker isolate network work from radio dispatch; packets may be dropped when offline or overloaded. On low internal heap the observer defers connection instead of deliberately restarting the node. ESPHome API and TCP Companion remain configured as before. Monitor logs under `meshcore.observer`, including seen/published/dropped counters. The feature is compiled out if `mqtt_observer` is absent. See `examples/mqtt-observer.yaml` for compile-only configuration. Hardware memory/OTA size, TLS handshake, reconnect and on-air coexistence are not yet certified; pin the last known working revision for unattended deployment.
+
 ## Installation
 
 Requires ESP32 with the Arduino framework and PlatformIO toolchain. The code uses the pinned MeshCore `companion-v1.19.0` and RadioLib 7.8.1 (commit `2325a38a89dd0f0e402c19f67fe910111da1e246`). This is a core-library upgrade, not the upstream standalone repeater/companion firmware. Custom TCP commands, storage, and access policy remain component-owned. Compile and verify on hardware before OTA. Do not also configure ESPHome SPI or a native LoRa component for the same radio. Use a suitable antenna and power supply.

@@ -1,0 +1,265 @@
+# Compile-only example. Adjust the radio wiring, RF settings and secrets for your board.
+esphome:
+  name: meshcore-observer-example
+esp32:
+  board: esp32dev
+  toolchain: platformio
+  framework:
+    type: arduino
+logger:
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+time:
+  - platform: sntp
+    id: observer_clock
+external_components:
+  - source:
+      type: local
+      path: ../components
+meshcore:
+  id: mesh_hub
+  radio: sx1262
+  sclk_pin: GPIO18
+  miso_pin: GPIO19
+  mosi_pin: GPIO13
+  cs_pin: GPIO25
+  reset_pin: GPIO26
+  busy_pin: GPIO32
+  dio1_pin: GPIO33
+  rxen_pin: GPIO16
+  txen_pin: GPIO17
+  # Waveshare Core1262-868M: RXEN high in RX, TXEN high in TX.
+  rf_switch_inverted: false
+  dio2_as_rf_switch: false
+  tcxo_voltage: 1.8
+  frequency: 869.618
+  bandwidth: 62.5
+  spreading_factor: 8
+  coding_rate: 8
+  tx_power: 2
+  node_name: ExampleRepeater
+  role: repeater
+  time_id: observer_clock
+  mqtt_observer:
+    iata: AMS  # compile-only example; configure your own region before use
+  zero_hop_advert_interval: 4h
+  flood_advert_interval: 48h
+  neighbor_timeout: 72h
+  regions:
+    - de-mitte
+    - de-ks-goe
+  channels:
+    - name: PrivateExample
+      key: !secret meshcore_private_channel_key
+    - name: Public
+      scope: de-mitte
+    - name: "#test"
+      scope: de-ks-goe
+  remote_password: !secret meshcore_remote_password
+  tcp_companion:
+    allowed_client: !secret meshcore_tcp_client_ip
+    port: 5000
+    allow_channel_edits: true
+    persist_messages: false
+    contact_cache_only: true
+  telemetry:
+    temperature: example_temperature
+    humidity: example_humidity
+    pressure: example_pressure
+sensor:
+  - platform: template
+    id: example_temperature
+    unit_of_measurement: "°C"
+    lambda: return 20.0;
+  - platform: template
+    id: example_humidity
+    unit_of_measurement: "%"
+    lambda: return 45.0;
+  - platform: template
+    id: example_pressure
+    unit_of_measurement: hPa
+    lambda: return 1013.0;
+  - platform: meshcore
+    meshcore_id: mesh_hub
+    rssi:
+      name: Mesh RSSI
+    snr:
+      name: Mesh SNR
+    rx_packets:
+      name: Mesh RX Packets
+    tx_packets:
+      name: Mesh TX Packets
+    rx_adverts:
+      name: Mesh RX Adverts
+    rx_channel_messages:
+      name: Mesh RX Channel Messages
+    rx_direct_messages:
+      name: Mesh RX Direct Messages
+    radio_rx_packets:
+      name: Mesh Radio RX Packets
+    radio_rx_errors:
+      name: Mesh Radio RX Errors
+    radio_irq_preamble:
+      name: Mesh Radio Preamble IRQs
+    radio_irq_sync:
+      name: Mesh Radio Sync IRQs
+    radio_irq_header_valid:
+      name: Mesh Radio Valid Header IRQs
+    radio_irq_header_error:
+      name: Mesh Radio Header Error IRQs
+    radio_irq_crc_error:
+      name: Mesh Radio CRC Error IRQs
+    radio_irq_rx_done:
+      name: Mesh Radio RX Done IRQs
+    radio_current_rssi:
+      name: Mesh Radio Current RSSI
+    radio_peak_rssi:
+      name: Mesh Radio Peak RSSI (10s)
+    radio_crc_errors:
+      name: Mesh Radio CRC Errors
+    radio_header_errors:
+      name: Mesh Radio Header Errors
+    radio_spi_errors:
+      name: Mesh Radio SPI Errors
+    radio_other_errors:
+      name: Mesh Radio Other RX Errors
+    radio_rx_start_errors:
+      name: Mesh Radio RX Start Errors
+    radio_last_error:
+      name: Mesh Radio Last Radio Error
+    radio_last_error_uptime:
+      name: Mesh Radio Last Radio Error Uptime
+    tx_zero_hop_adverts_queued:
+      name: Mesh Zero-Hop Adverts Queued
+    tx_flood_adverts_queued:
+      name: Mesh Flood Adverts Queued
+    forward_allowed:
+      name: Mesh Forward Allowed
+    forward_denied:
+      name: Mesh Forward Denied
+    tx_airtime:
+      name: Mesh TX Airtime
+    rx_airtime:
+      name: Mesh RX Airtime
+    noise_floor:
+      name: Mesh Noise Floor
+    discovery_results:
+      name: Mesh Discovery Replies
+    neighbors:
+      name: Mesh Neighbors
+    tx_duty_cycle:
+      name: Mesh TX Duty Cycle
+text_sensor:
+  - platform: meshcore
+    meshcore_id: mesh_hub
+    last_message:
+      name: Mesh Last Message
+    neighbor_summary:
+      name: Mesh Direct Neighbors
+    discovery_summary:
+      name: Mesh Discovery Summary
+    radio_registers:
+      name: Mesh Radio Registers
+    crash_summary:
+      name: Mesh Crash Summary
+  - platform: template
+    name: RF Test Summary
+    lambda: return id(mesh_hub).rf_test_summary();
+    update_interval: 5s
+select:
+  - platform: template
+    name: RF Test SF
+    id: rf_test_sf
+    optimistic: true
+    restore_value: false
+    initial_option: "SF8"
+    options:
+      - "SF7"
+      - "SF8"
+number:
+  - platform: template
+    name: RF Test Offset
+    id: rf_test_offset
+    unit_of_measurement: kHz
+    min_value: -20
+    max_value: 20
+    step: 1
+    optimistic: true
+    restore_value: false
+    initial_value: 0
+switch:
+  - platform: template
+    name: RF Test RX Boost
+    id: rf_test_boost
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  - platform: template
+    name: Mesh Forwarding
+    restore_mode: ALWAYS_ON
+    lambda: return id(mesh_hub).forwarding_enabled();
+    turn_on_action:
+      - lambda: id(mesh_hub).set_forwarding_enabled(true);
+    turn_off_action:
+      - lambda: id(mesh_hub).set_forwarding_enabled(false);
+button:
+  - platform: template
+    name: Discover Nearby Repeaters
+    icon: mdi:radar
+    on_press:
+      - lambda: id(mesh_hub).discover_repeaters();
+  - platform: template
+    name: Send Advert
+    on_press:
+      - meshcore.send_self_advert:
+          id: mesh_hub
+  - platform: template
+    name: Test Zero-Hop Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(false);
+  - platform: template
+    name: Test Unscoped Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true);
+  - platform: template
+    name: Test de-mitte Flood Advert
+    on_press:
+      - lambda: id(mesh_hub).test_advert(true, "de-mitte");
+  - platform: template
+    name: Start Reference RX 10 min
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(true);
+  - platform: template
+    name: Stop Reference RX
+    on_press:
+      - lambda: id(mesh_hub).request_radio_reference(false);
+
+  - platform: template
+    name: Start RF Profile Test 2 min
+    on_press:
+      - lambda: |-
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, (int) id(rf_test_offset).state, id(rf_test_boost).state);
+  - platform: template
+    name: Start RF Sweep
+    on_press:
+      - lambda: |-
+          id(mesh_hub).request_rf_test(id(rf_test_sf).current_option() == "SF7" ? 7 : 8, 0, id(rf_test_boost).state, true);
+  - platform: template
+    name: Start RF Switch AB Test
+    on_press:
+      - lambda: id(mesh_hub).request_rf_switch_ab_test();
+  - platform: template
+    name: Stop RF Test
+    on_press:
+      - lambda: id(mesh_hub).stop_rf_test();
+
+binary_sensor:
+  - platform: template
+    name: RF Test Active
+    lambda: return id(mesh_hub).rf_test_active();
+  - platform: template
+    name: Reference RX Active
+    lambda: return id(mesh_hub).radio_reference_active();

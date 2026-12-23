@@ -19,13 +19,15 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror tests/contact_allocation_failure_test.cpp -o /tmp/contact-allocation-failure
           /tmp/contact-allocation-failure
           CXX=g++ python3 tests/contact_update_test.py
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined tests/observer_wire_test.cpp -o /tmp/observer-wire
+          /tmp/observer-wire
   compile:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        config: [example.yaml, examples/tcp-companion.yaml, examples/sx1276.yaml]
+        config: [example.yaml, examples/tcp-companion.yaml, examples/sx1276.yaml, examples/mqtt-observer.yaml]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
