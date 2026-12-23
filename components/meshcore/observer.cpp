@@ -76,7 +76,7 @@ void Observer::capture(float snr, float rssi, const uint8_t *raw, int len) {
   if (!enabled() || !raw || len <= 0 || len > 255) return;
   ++seen_;
   if (!queue_ || !connected_.load() || stopping_.load()) { ++dropped_; return; }
-  const time_t epoch = time(nullptr);
+  const time_t epoch = std::time(nullptr);
   if (epoch < min_epoch_) { ++dropped_; return; }
   Record r{};
   r.epoch = uint32_t(epoch);
@@ -176,7 +176,7 @@ void Observer::run() {
   const std::string packet_topic = base_topic_ + "/packets";
   uint32_t backoff = 10000U;
   while (!stopping_.load()) {
-    const time_t epoch = time(nullptr);
+    const time_t epoch = std::time(nullptr);
     if (epoch < min_epoch_ || !enough_heap()) {
       ESP_LOGW(TAG, "Observer waiting for trusted time or TLS heap headroom");
       pause(60000U);
@@ -224,7 +224,7 @@ void Observer::run() {
           const uint32_t now = monotonic_ms();
           if (now - last_status >= 60000U) {
             last_status = now;
-            if (!publish(client, status_topic, status("online", uint32_t(time(nullptr))))) break;
+            if (!publish(client, status_topic, status("online", uint32_t(std::time(nullptr))))) break;
             ESP_LOGD(TAG, "Observer seen=%u published=%u dropped=%u",
                 unsigned(seen_.load()), unsigned(published_.load()), unsigned(dropped_.load()));
           }
@@ -236,7 +236,7 @@ void Observer::run() {
             ++published_;
           }
         }
-        if (connected_.load()) publish(client, status_topic, status("offline", uint32_t(time(nullptr))));
+        if (connected_.load()) publish(client, status_topic, status("offline", uint32_t(std::time(nullptr))));
       }
       connected_.store(false);
       esp_mqtt_client_stop(client);
