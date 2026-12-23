@@ -410,6 +410,11 @@ void MeshCoreComponent::loop() {
     this->rtc_clock_.tick();
     return;
   }
+  if (!temporary_name_.empty() && millis() - temporary_name_started_ >= 1800000U) {
+    temporary_name_.clear();
+    restore_advert_pending_ = true;
+    ESP_LOGI(TAG, "Temporary node name expired; restored YAML name");
+  }
   { CrashScope trace(CrashStage::Clock); this->poll_clock_(); }
   { CrashScope trace(CrashStage::RadioMonitor); this->update_radio_reference_(); this->poll_radio_monitor_(); }
   { CrashScope trace(CrashStage::MeshLoop); this->mesh_->loop(); }
@@ -431,6 +436,12 @@ void MeshCoreComponent::loop() {
     this->last_battery_pub_ms_ = now;
     this->on_battery_sample_();
   }
+
+  // Reannounce the canonical name once after automatic alias expiry. No flood
+  // is needed for the local observer; normal schedules remain independent.
+  if (restore_advert_pending_ && now - last_zero_hop_advert_ms_ >= 5000U &&
+      now - last_flood_advert_ms_ >= 5000U && send_self_advert_(false))
+    restore_advert_pending_ = false;
 
   // Independent schedules and wrap-safe elapsed timers.
   if (repeater_) {
@@ -530,7 +541,7 @@ bool MeshCoreComponent::send_text_message(const std::string &channel_name, const
     return false;
   }
 
-  const std::string &sender = this->node_name_;
+  const std::string &sender = this->node_name();
   const size_t prefix_len = sender.size() + 2;
   if (prefix_len >= MESHCORE_MAX_TEXT_LEN || text.empty() ||
       text.size() > MESHCORE_MAX_TEXT_LEN - prefix_len || !valid_chat_text(text) || !valid_chat_text(sender)) {
@@ -1455,8 +1466,9 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
     put32(48, static_cast<uint32_t>(LORA_FREQ * 1000 + 0.5f));
     put32(52, static_cast<uint32_t>(LORA_BW * 1000 + 0.5f));
     out[56] = LORA_SF; out[57] = LORA_CR;
-    size_t n = std::min<size_t>(node_name_.size(), 31);
-    memcpy(out + 58, node_name_.data(), n);
+    const auto &display_name = node_name();
+    size_t n = std::min<size_t>(display_name.size(), 31);
+    memcpy(out + 58, display_name.data(), n);
     tcp_frame_(out, 58 + n);
     return;
   }
@@ -1587,20 +1599,24 @@ void MeshCoreComponent::tcp_command_(const uint8_t *data, size_t len) {
       if (!clock_from_source_) sync_trusted_clock_(ts, false);
       ok(); break;
     }
-    case 8: { // App onboarding confirms the advertised name.
+    case 8: { // Optional RAM-only display alias via the trusted TCP companion.
       if (len < 2 || len > 33) { err(6); break; }
       size_t n = len - 1;
       if (data[len - 1] == 0) --n;
       const std::string name(reinterpret_cast<const char *>(data + 1), n);
-      // YAML is authoritative. Confirm the existing name without changing
-      // RF identity, persisted preferences, or repeater configuration.
+      if (name == node_name()) { ok(); break; }  // onboarding must not renew TTL
+      if (!allow_temporary_name_ || n == 0 || n > 31 ||
+          !contact_safety::valid_text(name.data(), n) ||
+          name.find_first_of("\r\n\t") != std::string::npos) { err(6); break; }
       if (name == node_name_) {
-        ESP_LOGI(TAG, "TCP companion confirmed configured node name");
-        ok();
+        temporary_name_.clear();
       } else {
-        ESP_LOGW(TAG, "TCP companion name differs from YAML; change node_name in ESPHome");
-        err(6);
+        temporary_name_ = name;
+        temporary_name_started_ = millis();
       }
+      restore_advert_pending_ = false;
+      ESP_LOGI(TAG, "TCP companion updated RAM-only node display name");
+      ok();
       break;
     }
     case 11: { // Onboarding may re-submit the current radio settings.
@@ -2002,8 +2018,8 @@ bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope)
   uint8_t adv_type = this->repeater_ ? ADV_TYPE_REPEATER : ADV_TYPE_CHAT;
 
   AdvertDataBuilder builder = this->gps_valid_
-      ? AdvertDataBuilder(adv_type, this->node_name_.c_str(), this->gps_lat_, this->gps_lng_)
-      : AdvertDataBuilder(adv_type, this->node_name_.c_str());
+      ? AdvertDataBuilder(adv_type, this->node_name().c_str(), this->gps_lat_, this->gps_lng_)
+      : AdvertDataBuilder(adv_type, this->node_name().c_str());
 
   uint8_t buf[MAX_ADVERT_DATA_SIZE];
   uint8_t len = builder.encodeTo(buf);
@@ -2031,7 +2047,7 @@ bool MeshCoreComponent::send_self_advert_(bool flood, const TransportKey *scope)
   }
   // Dispatcher owns the queued packet.
   ESP_LOGI(TAG, "self-advert queued: '%s' %s type=%d (%u bytes), epoch=%u",
-           node_name_.c_str(), flood ? (scope ? "scoped flood" : "unscoped flood") : "zero-hop",
+           node_name().c_str(), flood ? (scope ? "scoped flood" : "unscoped flood") : "zero-hop",
            adv_type, (unsigned) len, (unsigned) rtc_clock_.getCurrentTime());
   return true;
 }
@@ -3085,6 +3101,18 @@ void EsphomeMesh::log_forward_tx_(mesh::Packet *packet, int len, bool success) {
 
 void EsphomeMesh::logTx(mesh::Packet *packet, int len) {
   log_forward_tx_(packet, len, true);
+#ifdef USE_MESHCORE_OBSERVER
+  // Only our own freshly transmitted signed advert; no forwarded adverts or chat.
+  if (owner_->observer_.publishes_own_adverts() && packet &&
+      packet->getPayloadType() == PAYLOAD_TYPE_ADVERT && packet->getPathHashCount() == 0 &&
+      packet->payload_len >= PUB_KEY_SIZE + 4 + 64 &&
+      memcmp(packet->payload, self_id.pub_key, PUB_KEY_SIZE) == 0 &&
+      packet->getRawLength() > 0 && packet->getRawLength() <= 255) {
+    uint8_t raw[255];
+    const uint8_t size = packet->writeTo(raw);
+    owner_->observer_.capture(NAN, NAN, raw, size, true);
+  }
+#endif
 }
 
 void EsphomeMesh::logTxFail(mesh::Packet *packet, int len) {

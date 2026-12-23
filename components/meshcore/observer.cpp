@@ -72,7 +72,7 @@ void Observer::start(const mesh::LocalIdentity &id, const std::string &name,
   started_ = true;
 }
 
-void Observer::capture(float snr, float rssi, const uint8_t *raw, int len) {
+void Observer::capture(float snr, float rssi, const uint8_t *raw, int len, bool tx) {
   if (!enabled() || !raw || len <= 0 || len > 255) return;
   ++seen_;
   if (!queue_ || !connected_.load() || stopping_.load()) { ++dropped_; return; }
@@ -83,8 +83,10 @@ void Observer::capture(float snr, float rssi, const uint8_t *raw, int len) {
   r.snr = snr;
   r.rssi = rssi;
   r.len = uint8_t(len);
+  r.tx = tx;
   memcpy(r.raw, raw, len);
-  if (xQueueSend(queue_, &r, 0) != pdTRUE) ++dropped_;
+  // Prioritize the occasional self-advert over RX backlog, still zero-wait.
+  if ((tx ? xQueueSendToFront(queue_, &r, 0) : xQueueSend(queue_, &r, 0)) != pdTRUE) ++dropped_;
 }
 
 void Observer::task_entry(void *arg) {
@@ -146,7 +148,7 @@ std::string Observer::packet(const Record &r) const {
   packet.calculatePacketHash(hash);
   static constexpr const char *routes[]{"F", "F", "D", "T"};
   std::string json = "{\"origin\":" + ow::quote(name_) + ",\"origin_id\":" + ow::quote(pubkey_) +
-      ",\"type\":\"PACKET\",\"direction\":\"rx\",\"timestamp\":" +
+      ",\"type\":\"PACKET\",\"direction\":" + ow::quote(r.tx ? "tx" : "rx") + ",\"timestamp\":" +
       ow::quote(time_string(r.epoch, "%Y-%m-%dT%H:%M:%SZ")) +
       ",\"time\":" + ow::quote(time_string(r.epoch, "%H:%M:%S")) +
       ",\"date\":" + ow::quote(time_string(r.epoch, "%d/%m/%Y")) +
@@ -234,6 +236,7 @@ void Observer::run() {
             if (json.empty()) { ++dropped_; continue; }
             if (!publish(client, packet_topic, json)) { ++dropped_; break; }
             ++published_;
+            if (r.tx) ESP_LOGI(TAG, "Own TX advert published to MQTT");
           }
         }
         if (connected_.load()) publish(client, status_topic, status("offline", uint32_t(std::time(nullptr))));

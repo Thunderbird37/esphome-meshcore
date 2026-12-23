@@ -17,20 +17,23 @@ namespace esphome::meshcore {
 // DNS, connection management and MQTT writes are confined to background tasks.
 class Observer {
  public:
-  void configure(const std::string &iata, const std::string &host) {
+  void configure(const std::string &iata, const std::string &host, bool own_adverts) {
     iata_ = iata;
     host_ = host;
+    own_adverts_ = own_adverts;
   }
+  bool publishes_own_adverts() const { return enabled() && own_adverts_; }
   bool enabled() const { return !iata_.empty(); }
   void start(const mesh::LocalIdentity &id, const std::string &name,
              const std::string &version, uint32_t min_epoch);
-  void capture(float snr, float rssi, const uint8_t *raw, int len);
+  void capture(float snr, float rssi, const uint8_t *raw, int len, bool tx = false);
   void shutdown() { stopping_.store(true); }
  private:
   struct Record {
     uint32_t epoch;
     float snr, rssi;
     uint8_t len;
+    bool tx;
     uint8_t raw[255];
   };
   static void task_entry(void *arg);
@@ -45,7 +48,7 @@ class Observer {
   const mesh::LocalIdentity *identity_{nullptr};  // stable after mesh init; never exported
   std::string iata_, host_, name_, version_, pubkey_, base_topic_;
   QueueHandle_t queue_{nullptr};
-  bool started_{false}, attempted_{false};
+  bool started_{false}, attempted_{false}, own_adverts_{false};
   uint32_t last_start_attempt_{0}, min_epoch_{0};
   std::atomic<bool> connected_{false}, failed_{false}, stopping_{false};
   std::atomic<uint32_t> seen_{0}, dropped_{0}, published_{0};

@@ -449,10 +449,12 @@ CONFIG_SCHEMA = cv.All(
                 cv.Optional("allow_channel_edits", default=True): cv.boolean,
                 cv.Optional("persist_messages", default=False): cv.boolean,
                 cv.Optional("contact_cache_only", default=False): cv.boolean,
+                cv.Optional("allow_temporary_name", default=False): cv.boolean,
             }),
             cv.Optional(CONF_MQTT_OBSERVER): cv.Schema({
                 cv.Required("iata"): _observer_iata,
                 cv.Optional("broker", default="mqtt.meshcore-analyzer.eu"): _observer_host,
+                cv.Optional("publish_own_adverts", default=False): cv.boolean,
             }),
             cv.Optional(CONF_REMOTE_PASSWORD): _validate_remote_password,
             cv.Optional("telemetry"): cv.Schema({
@@ -513,6 +515,7 @@ async def to_code(config):
         cg.add(var.set_tcp_channel_edits(tcp["allow_channel_edits"]))
         cg.add(var.set_tcp_persist_messages(tcp["persist_messages"]))
         cg.add(var.set_contact_cache_only(tcp["contact_cache_only"]))
+        cg.add(var.set_allow_temporary_name(tcp["allow_temporary_name"]))
     if observer := config.get(CONF_MQTT_OBSERVER):
         from esphome.components.esp32 import (
             add_idf_component, add_idf_sdkconfig_option, idf_version,
@@ -528,7 +531,7 @@ async def to_code(config):
                        "CONFIG_MQTT_TRANSPORT_WEBSOCKET_SECURE", "CONFIG_MQTT_TRANSPORT_SSL"):
             add_idf_sdkconfig_option(option, True)
         cg.add_define("USE_MESHCORE_OBSERVER")
-        cg.add(var.set_mqtt_observer(observer["iata"], observer["broker"]))
+        cg.add(var.set_mqtt_observer(observer["iata"], observer["broker"], observer["publish_own_adverts"]))
     if telem := config.get("telemetry"):
         for name in ("temperature", "humidity", "pressure"):
             if name in telem:

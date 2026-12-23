@@ -46,6 +46,7 @@ meshcore:
   time_id: observer_clock
   mqtt_observer:
     iata: AMS  # compile-only example; configure your own region before use
+    publish_own_adverts: true
   zero_hop_advert_interval: 4h
   flood_advert_interval: 48h
   neighbor_timeout: 72h
@@ -61,6 +62,7 @@ meshcore:
       scope: de-ks-goe
   remote_password: !secret meshcore_remote_password
   tcp_companion:
+    allow_temporary_name: true
     allowed_client: !secret meshcore_tcp_client_ip
     port: 5000
     allow_channel_edits: true

@@ -358,7 +358,7 @@ class MeshCoreComponent : public Component {
 
   void set_node_name(const std::string &name) { this->node_name_ = name; }
 #ifdef USE_MESHCORE_OBSERVER
-  void set_mqtt_observer(const std::string &iata, const std::string &host) { observer_.configure(iata, host); }
+  void set_mqtt_observer(const std::string &iata, const std::string &host, bool own_adverts) { observer_.configure(iata, host, own_adverts); }
 #endif
   void set_storage_id(const std::string &id) { this->storage_id_ = id; }
   const std::string &storage_id() const { return storage_id_.empty() ? node_name_ : storage_id_; }
@@ -375,7 +375,8 @@ class MeshCoreComponent : public Component {
   const std::string &remote_password() const { return remote_password_; }
   bool accept_remote_login_timestamp(uint32_t ts);
   uint16_t remote_battery() { return board_.getBattMilliVolts(); }
-  const std::string &node_name() const { return node_name_; }
+  const std::string &node_name() const { return temporary_name_.empty() ? node_name_ : temporary_name_; }
+  void set_allow_temporary_name(bool enabled) { allow_temporary_name_ = enabled; }
   bool remote_enabled() const { return repeater_ && !remote_password_.empty(); }
   void set_static_identity(const std::string &hex) { this->static_identity_hex_ = hex; }
   void set_repeater(bool repeater) { this->repeater_ = repeater; }
@@ -578,6 +579,10 @@ class MeshCoreComponent : public Component {
   sensor::Sensor *telemetry_temperature_{nullptr}, *telemetry_humidity_{nullptr}, *telemetry_pressure_{nullptr};
 
    std::string node_name_{"esphome-mesh"};
+   // RAM-only display alias, never used as NVS/identity storage namespace.
+   std::string temporary_name_;
+   bool allow_temporary_name_{false}, restore_advert_pending_{false};
+   uint32_t temporary_name_started_{0};
    // Stable namespace for all existing MeshCore preferences; empty preserves legacy behaviour.
    std::string storage_id_;
    bool repeater_{false};
