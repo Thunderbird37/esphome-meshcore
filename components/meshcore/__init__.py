@@ -711,6 +711,9 @@ async def to_code(config):
     # Force the missing standard declaration into C++ library translation units,
     # without affecting C or assembler sources.
     cg.add_build_flag(f'-include "{compat_path / "time_compat.h"}"')
+    # APFS is commonly case-insensitive: libsodium/utils.h may otherwise
+    # shadow MeshCore/Utils.h. Apply a C++-only include priority on Darwin.
+    cg.add_platformio_option("extra_scripts", [f"pre:{compat_path / 'macos_include_priority.py'}"])
 
     # Re-enable the Arduino bundled libraries we need. Since ESPHome
     # 2026.2 the ESP32 Arduino build disables all of them by default and
