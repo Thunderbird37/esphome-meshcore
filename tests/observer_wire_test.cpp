@@ -29,6 +29,22 @@ int main() {
   assert(signed_input && jwt.substr(jwt.rfind('.') + 1) == hex(
       reinterpret_cast<const uint8_t *>(std::string(64, char(0xab)).data()), 64, false));
 
+  HardwareStats stats;
+  const auto absent = hardware_stats(stats, 10, 64000, 48000, 24000, 0, "sw");
+  assert(absent.find("\"battery_mv\"") == std::string::npos);
+  assert(absent.find("\"packets_received\"") == std::string::npos);
+  assert(absent.find("\"internal_heap\":64000") != std::string::npos);
+  stats.valid = true; stats.noise_floor = -115;
+  stats.packets_received = 42481; stats.packets_sent = 13637; stats.recv_errors = 15985;
+  const auto present = hardware_stats(stats, 20, 64000, 48000, 24000, 2, "panic");
+  assert(present.find("\"noise_floor\":-115") != std::string::npos);
+  assert(present.find("\"packets_received\":42481") != std::string::npos);
+  assert(present.find("\"packets_sent\":13637") != std::string::npos);
+  assert(present.find("\"recv_errors\":15985") != std::string::npos);
+  assert(present.find("\"battery_mv\"") == std::string::npos);
+  stats.battery_mv = 3800;
+  assert(hardware_stats(stats, 20, 64000, 48000, 24000, 0, nullptr).find("\"battery_mv\":3800") != std::string::npos);
+
   Frame f;
   const uint8_t flood[] = {0x15, 0x42, 0x12, 0x34, 0x56, 0x78, 0xFF};
   assert(parse(flood, sizeof(flood), f));

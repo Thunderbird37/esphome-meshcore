@@ -423,7 +423,40 @@ void MeshCoreComponent::loop() {
 #if defined(USE_MESHCORE_OBSERVER) && defined(USE_TIME) && defined(USE_WIFI)
   if (observer_.enabled() && clock_from_source_ && time_source_ && time_source_->now().is_valid() &&
       wifi::global_wifi_component && wifi::global_wifi_component->is_connected()) {
-    observer_.start(mesh_->self_id, node_name_, firmware_version_, build_epoch_ - 86400U);
+    // Only the component task reads live radio/dispatcher counters. Copy a
+    // small snapshot; the MQTT worker never accesses radio or mesh objects.
+    const uint32_t observer_now = millis();
+    if (!observer_stats_sampled_ || observer_now - observer_stats_ms_ >= 30000U) {
+      observer_wire::HardwareStats stats;
+      stats.packets_sent = mesh_->getNumSentFlood() + mesh_->getNumSentDirect();
+      stats.packets_received = mesh_->getNumRecvFlood() + mesh_->getNumRecvDirect();
+      stats.recv_errors = radio_wrapper_->getPacketsRecvErrors();
+      stats.tx_air_secs = mesh_->getTotalAirTime() / 1000U;
+      stats.rx_air_secs = mesh_->getReceiveAirTime() / 1000U;
+      stats.errors = mesh_->_err_flags;
+      stats.noise_floor = radio_wrapper_->getNoiseFloor();
+#ifdef PIN_VBAT_READ
+      stats.battery_mv = board_.getBattMilliVolts();
+#endif
+      stats.forwarding = repeater_ && forwarding_enabled_;
+      stats.valid = true;
+      observer_.update_stats(stats);
+      observer_stats_sampled_ = true;
+      observer_stats_ms_ = observer_now;
+    }
+    static const std::string radio_info = [] {
+      char info[64];
+      snprintf(info, sizeof(info), "%.6f,%.1f,%d,%d",
+               double(LORA_FREQ), double(LORA_BW), int(LORA_SF), int(LORA_CR));
+      return std::string(info);
+    }();
+    observer_.start(mesh_->self_id, node_name_, firmware_version_, radio_info, build_epoch_ - 86400U);
+    // Initial RF advert may have preceded TLS/time sync. Reannounce once per
+    // boot after the broker is online, never on every token renewal.
+    if (repeater_ && observer_.publishes_own_adverts() && observer_.connected() &&
+        !observer_boot_advert_ && observer_now - last_zero_hop_advert_ms_ >= 5000U &&
+        observer_now - last_flood_advert_ms_ >= 5000U &&
+        send_self_advert_(false)) observer_boot_advert_ = true;
   }
 #endif
   if (tcp_contacts_dirty_ && millis() - tcp_contacts_dirty_ms_ >= 30000U) tcp_save_contacts_();

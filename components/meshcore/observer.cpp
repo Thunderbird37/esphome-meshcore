@@ -9,6 +9,7 @@
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
+#include <esp_system.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,7 +45,7 @@ bool Observer::enough_heap() const {
 }
 
 void Observer::start(const mesh::LocalIdentity &id, const std::string &name,
-                     const std::string &version, uint32_t min_epoch) {
+                     const std::string &version, const std::string &radio, uint32_t min_epoch) {
   if (!enabled() || started_ || stopping_.load()) return;
   const uint32_t now = monotonic_ms();
   if (attempted_ && now - last_start_attempt_ < 60000U) return;
@@ -57,6 +58,7 @@ void Observer::start(const mesh::LocalIdentity &id, const std::string &name,
   identity_ = &id;
   name_ = name;
   version_ = version;
+  radio_ = radio;
   min_epoch_ = min_epoch;
   pubkey_ = ow::hex(id.pub_key, 32);
   base_topic_ = "meshcore/" + iata_ + "/" + pubkey_;
@@ -138,12 +140,43 @@ bool Observer::publish(esp_mqtt_client_handle_t client, const std::string &topic
       int(json.size()), 0, 0) >= 0;
 }
 
-std::string Observer::status(const char *state, uint32_t epoch) const {
-  return "{\"origin\":" + ow::quote(name_) + ",\"origin_id\":" + ow::quote(pubkey_) +
+static const char *reset_token() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_EXT: return "ext";
+    case ESP_RST_SW: return "sw";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "wdt";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "sdio";
+    default: return "unknown";
+  }
+}
+
+std::string Observer::status(const char *state, uint32_t epoch) {
+  std::string json = "{\"origin\":" + ow::quote(name_) + ",\"origin_id\":" + ow::quote(pubkey_) +
       ",\"status\":" + ow::quote(state) + ",\"timestamp\":" +
       ow::quote(time_string(epoch, "%Y-%m-%dT%H:%M:%SZ")) +
       ",\"model\":\"ESP32\",\"firmware_version\":" + ow::quote(version_) +
-      ",\"client_version\":\"esphome-meshcore\"}";
+      ",\"radio\":" + ow::quote(radio_) +
+      ",\"client_version\":\"esphome-meshcore\"";
+  // A last-will/offline message must not present stale counters as live stats.
+  if (strcmp(state, "online") == 0) {
+    ow::HardwareStats stats;
+    portENTER_CRITICAL(&stats_lock_);
+    stats = stats_;
+    portEXIT_CRITICAL(&stats_lock_);
+    if (stats.valid) json += ",\"repeat\":" + ow::quote(stats.forwarding ? "on" : "off");
+    constexpr uint32_t caps = MALLOC_CAP_INTERNAL;
+    json += ",\"stats\":" + ow::hardware_stats(stats, uint64_t(esp_timer_get_time() / 1000000ULL),
+        heap_caps_get_free_size(caps), heap_caps_get_minimum_free_size(caps),
+        heap_caps_get_largest_free_block(caps), queue_ ? uxQueueMessagesWaiting(queue_) : 0,
+        reset_token());
+  }
+  return json + "}";
 }
 
 std::string Observer::packet(const Record &r) const {

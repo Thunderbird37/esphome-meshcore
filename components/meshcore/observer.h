@@ -2,6 +2,7 @@
 #include "esphome/core/defines.h"
 #ifdef USE_MESHCORE_OBSERVER
 
+#include "observer_wire.h"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -23,9 +24,15 @@ class Observer {
     own_adverts_ = own_adverts;
   }
   bool publishes_own_adverts() const { return enabled() && own_adverts_; }
+  bool connected() const { return connected_.load(); }
+  void update_stats(const observer_wire::HardwareStats &stats) {
+    portENTER_CRITICAL(&stats_lock_);
+    stats_ = stats;
+    portEXIT_CRITICAL(&stats_lock_);
+  }
   bool enabled() const { return !iata_.empty(); }
   void start(const mesh::LocalIdentity &id, const std::string &name,
-             const std::string &version, uint32_t min_epoch);
+             const std::string &version, const std::string &radio, uint32_t min_epoch);
   void capture(float snr, float rssi, const uint8_t *raw, int len, bool tx = false);
   void shutdown() { stopping_.store(true); }
  private:
@@ -41,12 +48,14 @@ class Observer {
   void run();
   void pause(uint32_t ms);
   bool publish(esp_mqtt_client_handle_t client, const std::string &topic, const std::string &json);
-  std::string status(const char *state, uint32_t epoch) const;
+  std::string status(const char *state, uint32_t epoch);
   std::string packet(const Record &r) const;
   bool enough_heap() const;
 
   const mesh::LocalIdentity *identity_{nullptr};  // stable after mesh init; never exported
-  std::string iata_, host_, name_, version_, pubkey_, base_topic_;
+  std::string iata_, host_, name_, version_, radio_, pubkey_, base_topic_;
+  portMUX_TYPE stats_lock_ = portMUX_INITIALIZER_UNLOCKED;
+  observer_wire::HardwareStats stats_{};
   QueueHandle_t queue_{nullptr};
   bool started_{false}, attempted_{false}, own_adverts_{false};
   uint32_t last_start_attempt_{0}, min_epoch_{0};

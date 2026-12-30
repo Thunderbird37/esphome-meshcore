@@ -61,6 +61,39 @@ std::string token(const std::string &pubkey, const std::string &aud, uint32_t no
   return input + "." + hex(sig, sizeof(sig), false);
 }
 
+// MeshCore MQTT status stats, in the units used by the reference bridge.
+struct HardwareStats {
+  uint32_t packets_sent{0}, packets_received{0}, recv_errors{0};
+  uint32_t tx_air_secs{0}, rx_air_secs{0}, errors{0};
+  int32_t noise_floor{-999};
+  uint32_t battery_mv{0};
+  bool valid{false}, forwarding{false};
+};
+
+inline std::string hardware_stats(const HardwareStats &s, uint64_t uptime_secs,
+    uint32_t heap, uint32_t heap_min, uint32_t heap_largest, uint32_t queue_len,
+    const char *reset_reason) {
+  std::string out = "{\"uptime_secs\":" + std::to_string(uptime_secs) +
+      ",\"internal_heap\":" + std::to_string(heap) +
+      ",\"heap_min\":" + std::to_string(heap_min) +
+      ",\"heap_largest\":" + std::to_string(heap_largest) +
+      ",\"queue_len\":" + std::to_string(queue_len) +
+      ",\"mqtt_slots_up\":1,\"mqtt_slots_total\":1";
+  if (reset_reason && *reset_reason)
+    out += ",\"reset_reason\":" + quote(reset_reason);
+  if (s.valid) {
+    out += ",\"packets_sent\":" + std::to_string(s.packets_sent) +
+        ",\"packets_received\":" + std::to_string(s.packets_received) +
+        ",\"recv_errors\":" + std::to_string(s.recv_errors) +
+        ",\"tx_air_secs\":" + std::to_string(s.tx_air_secs) +
+        ",\"rx_air_secs\":" + std::to_string(s.rx_air_secs) +
+        ",\"errors\":" + std::to_string(s.errors);
+    if (s.noise_floor > -999) out += ",\"noise_floor\":" + std::to_string(s.noise_floor);
+    if (s.battery_mv) out += ",\"battery_mv\":" + std::to_string(s.battery_mv);
+  }
+  return out + "}";
+}
+
 struct Frame {
   uint8_t type{0}, route{0}, width{0}, count{0};
   size_t path_offset{0}, payload_offset{0}, payload_len{0};

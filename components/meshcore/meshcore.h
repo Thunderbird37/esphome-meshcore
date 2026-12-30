@@ -626,6 +626,8 @@ class MeshCoreComponent : public Component {
   std::string remote_password_;
 #ifdef USE_MESHCORE_OBSERVER
   Observer observer_;
+  bool observer_stats_sampled_{false}, observer_boot_advert_{false};
+  uint32_t observer_stats_ms_{0};
 #endif
   ESPPreferenceObject remote_login_pref_;
   uint32_t remote_login_highwater_{0};
